@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ML Experiment Orchestrator — Phase 1A (Pre-Transform Review)</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>ML Experiment Orchestrator</h1>
+      <p class="subtitle">Phase 1A: Validation, Profiling, Full EDA &amp; Human-in-the-Loop Pre-Transform Approval</p>
+    </div>
+    <span id="status-badge" class="badge badge-idle">Idle</span>
+  </header>
+
+  <main class="container">
+    <!-- 1. Upload & Goal -->
+    <section class="card">
+      <h2>1. Upload Dataset &amp; Goal</h2>
+      <form id="upload-form" class="upload-grid">
+        <label class="field">
+          <span>CSV File</span>
+          <input id="csv-file" type="file" accept=".csv" required />
+        </label>
+        <label class="field">
+          <span>Target Column <small>(leave blank for clustering)</small></span>
+          <input id="target-input" type="text" placeholder="e.g. churn" />
+        </label>
+        <label class="field field-wide">
+          <span>Goal</span>
+          <input id="goal-input" type="text" placeholder="e.g. Predict customer churn, metric = F1" />
+        </label>
+        <div class="actions-end">
+          <button id="start-btn" type="submit" class="btn btn-primary">Analyze &amp; Build Plan</button>
+        </div>
+      </form>
+      <div id="error-banner" class="banner banner-error hidden"></div>
+      <div id="approved-banner" class="banner banner-success hidden"></div>
+    </section>
+
+    <!-- 2. Stepper & Live Events -->
+    <section id="pipeline-section" class="card hidden">
+      <h2>2. Agent Progress</h2>
+      <ol id="stepper" class="stepper">
+        <li data-step="validate">Validate</li>
+        <li data-step="quality">Profile &amp; Quality</li>
+        <li data-step="eda">Full EDA</li>
+        <li data-step="cleaning_agent">Cleaning Agent</li>
+        <li data-step="checkpoint">Human Checkpoint</li>
+      </ol>
+      <ul id="events-log" class="events-log"></ul>
+    </section>
+
+    <!-- 3. Quality Score & Report -->
+    <section id="quality-section" class="card hidden">
+      <div class="section-head">
+        <h2>3. Data Quality Score &amp; Diagnostics</h2>
+        <span id="problem-pill" class="pill"></span>
+      </div>
+      <div class="quality-grid">
+        <div class="score-box">
+          <div id="quality-score" class="score-num">--</div>
+          <div id="quality-grade" class="score-grade">--</div>
+        </div>
+        <div class="stats-grid" id="quality-stats"></div>
+      </div>
+      <ul id="quality-warnings" class="warnings-list"></ul>
+    </section>
+
+    <!-- 4. Full EDA & Profile Viewer -->
+    <section id="eda-section" class="card hidden">
+      <div class="section-head">
+        <h2>4. Full Exploratory Data Analysis (EDA)</h2>
+        <div class="tab-bar" id="eda-tabs"></div>
+      </div>
+      <div id="plotly-chart" class="chart-box"></div>
+      <div id="tables-view" class="hidden"></div>
+      <div id="profile-view" class="hidden">
+        <iframe id="profile-frame" title="ydata-profiling report" class="profile-frame"></iframe>
+      </div>
+    </section>
+
+    <!-- 5. Human-in-the-Loop Pre-Transform Checkpoint -->
+    <section id="hitl-section" class="card card-accent hidden">
+      <h2>5. Human Checkpoint: Pre-Transform Plan Review</h2>
+      <p class="hint">Review the Data Cleaning Agent's plan and edit canonical text lists before any transforms or train/test split run.</p>
+
+      <div id="plan-summary" class="plan-grid"></div>
+
+      <div id="canonical-editors" class="canonical-section"></div>
+
+      <div class="hitl-controls">
+        <label class="field field-wide">
+          <span>Feedback for Cleaning Agent <small>(optional — e.g. "Use MAD for outliers and SMOTE for balancing")</small></span>
+          <textarea id="feedback-input" rows="2" placeholder="Describe changes you want the Cleaning Agent to make..."></textarea>
+        </label>
+        <div class="hitl-buttons">
+          <button id="revise-btn" type="button" class="btn btn-secondary">Request Changes</button>
+          <button id="approve-btn" type="button" class="btn btn-approve">Approve Plan &amp; Canonical List</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
