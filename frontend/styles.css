@@ -180,3 +180,18 @@ th { background: #f1f5f9; font-weight: 600; }
 
 .hitl-controls { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
 .hitl-buttons { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+
+.download-block { margin-top: 8px; font-size: 13px; }
+.download-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.btn-download {
+  display: inline-block;
+  padding: 7px 13px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  color: var(--primary);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.btn-download:hover { background: #eff6ff; border-color: var(--primary); }

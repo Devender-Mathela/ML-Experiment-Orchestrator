@@ -3,21 +3,31 @@ import pandas as pd
 from app.pipeline import cleaning
 
 
-def _choose_outlier_method(notes_text: str, outlier_cols: dict) -> str:
-    if "mad" in notes_text:
-        return "mad"
-    if "skip outlier" in notes_text or "no outlier" in notes_text:
-        return "none"
-    return "iqr" if outlier_cols else "iqr"
+def _choose_outlier_method(notes: list[str]) -> str:
+    """Pick outlier method from newest revision note first."""
+    for text in reversed(notes):
+        t = text.lower()
+        if "skip outlier" in t or "no outlier" in t:
+            return "none"
+        if "mad" in t:
+            return "mad"
+        if "iqr" in t:
+            return "iqr"
+    return "iqr"
 
 
-def _choose_balancing_strategy(problem_type: str | None, imbalance_ratio: float | None, goal_and_notes: str) -> str:
+def _choose_balancing_strategy(problem_type: str | None, imbalance_ratio: float | None, goal: str, notes: list[str]) -> str:
+    """Pick balancing strategy from newest revision note first, falling back to goal then imbalance ratio."""
     if problem_type != "classification":
         return "none"
-    if "smote" in goal_and_notes:
-        return "smote"
-    if "no balanc" in goal_and_notes or "skip balanc" in goal_and_notes:
-        return "none"
+    for text in reversed([goal, *notes]):
+        t = text.lower()
+        if "no balanc" in t or "skip balanc" in t:
+            return "none"
+        if "class_weight" in t or "class weight" in t:
+            return "class_weight"
+        if "smote" in t:
+            return "smote"
     return "class_weight" if (imbalance_ratio is None or imbalance_ratio >= 1.5) else "none"
 
 
@@ -33,8 +43,6 @@ def build_cleaning_plan(
     """Build a pre-approval cleaning & prep plan without mutating the raw DataFrame."""
     notes = revision_notes or []
     overrides = canonical_overrides or {}
-    notes_text = " ".join(notes).lower()
-    combined_text = f"{goal} {notes_text}".lower()
 
     breakdown = quality_report.get("breakdown", {})
     outlier_cols = breakdown.get("outlier_columns", {})
@@ -50,8 +58,8 @@ def build_cleaning_plan(
         canonical_lists[col] = canon
         text_previews[col] = cleaning.preview_canonical_changes(df[col], canon)
 
-    outlier_method = _choose_outlier_method(notes_text, outlier_cols)
-    balance_strategy = _choose_balancing_strategy(problem_type, imbalance_ratio, combined_text)
+    outlier_method = _choose_outlier_method(notes)
+    balance_strategy = _choose_balancing_strategy(problem_type, imbalance_ratio, goal, notes)
     rare_label = any(df[c].nunique(dropna=True) > 10 for c in text_cols)
 
     plan = {

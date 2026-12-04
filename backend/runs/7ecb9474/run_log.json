@@ -1,0 +1,235 @@
+{
+  "run_id": "7ecb9474",
+  "problem_type": "classification",
+  "goal": "",
+  "target": "churn",
+  "versions": {
+    "python": "3.10.11",
+    "pandas": "2.3.3",
+    "scikit-learn": "1.7.2",
+    "feature-engine": "1.9.4",
+    "imbalanced-learn": "0.14.2",
+    "pandera": "0.36.0",
+    "rapidfuzz": "3.14.5"
+  },
+  "cleaning_plan": {
+    "text_cleaning": {
+      "columns": [
+        "city"
+      ],
+      "operations": [
+        "strip",
+        "lowercase",
+        "rapidfuzz_canonical_map"
+      ],
+      "previews": {
+        "city": [
+          {
+            "raw": "Delhi",
+            "cleaned": "delhi",
+            "count": 284
+          },
+          {
+            "raw": "Mumbai",
+            "cleaned": "mumbai",
+            "count": 143
+          },
+          {
+            "raw": "Pune",
+            "cleaned": "pune",
+            "count": 108
+          },
+          {
+            "raw": "DELHI",
+            "cleaned": "delhi",
+            "count": 12
+          },
+          {
+            "raw": "Pun\u00e9",
+            "cleaned": "pun\u00e9",
+            "count": 9
+          },
+          {
+            "raw": "Dehli",
+            "cleaned": "delhi",
+            "count": 8
+          },
+          {
+            "raw": "Mumbay",
+            "cleaned": "mumbai",
+            "count": 7
+          },
+          {
+            "raw": "delhi ",
+            "cleaned": "delhi",
+            "count": 7
+          },
+          {
+            "raw": "pune ",
+            "cleaned": "pune",
+            "count": 5
+          }
+        ]
+      }
+    },
+    "duplicates": {
+      "duplicate_rows": 15,
+      "action": "drop_duplicates"
+    },
+    "outliers": {
+      "method": "iqr",
+      "affected_columns": [
+        "age",
+        "income"
+      ],
+      "tool": "feature-engine Winsorizer"
+    },
+    "imputation": {
+      "numeric": "IterativeImputer",
+      "categorical": "CategoricalImputer(fill_value='missing')"
+    },
+    "feature_engineering": {
+      "encoder": "OneHotEncoder",
+      "rare_label_encoding": false,
+      "scaler": "StandardScaler"
+    },
+    "balancing": {
+      "strategy": "class_weight",
+      "imbalance_ratio": 9.42
+    },
+    "notes_applied": []
+  },
+  "canonical_lists": {
+    "city": [
+      "delhi",
+      "mumbai",
+      "pune",
+      "pun\u00e9"
+    ]
+  },
+  "clean_diff": {
+    "rows_before": 615,
+    "rows_after": 600,
+    "duplicates_dropped": 15,
+    "text_rows_normalized": {
+      "city": 583
+    }
+  },
+  "split_info": {
+    "train_rows_before_balance": 480,
+    "train_rows_after_balance": 480,
+    "test_rows": 120,
+    "stratified": true,
+    "balance_strategy": "class_weight",
+    "train_class_counts_before": {
+      "0": 434,
+      "1": 46
+    },
+    "train_class_counts_after": {
+      "0": 434,
+      "1": 46
+    }
+  },
+  "post_validation": {
+    "passed": true,
+    "train_rows": 480,
+    "test_rows": 120,
+    "feature_count": 7,
+    "feature_names": [
+      "age",
+      "income",
+      "city_delhi",
+      "city_pune",
+      "city_mumbai",
+      "city_pun\u00e9",
+      "city_missing"
+    ],
+    "null_count": 0
+  },
+  "events": [
+    {
+      "step": "validate",
+      "message": "Running Pandera input validation and problem-type detection",
+      "status": "info",
+      "timestamp": "2026-12-04T17:59:04.234749+00:00"
+    },
+    {
+      "step": "validate",
+      "message": "Validation passed (problem_type=classification)",
+      "status": "done",
+      "timestamp": "2026-12-04T17:59:04.270040+00:00"
+    },
+    {
+      "step": "quality",
+      "message": "Profiling dataset and computing 0-100 quality score",
+      "status": "info",
+      "timestamp": "2026-12-04T17:59:04.270040+00:00"
+    },
+    {
+      "step": "quality",
+      "message": "Quality score: 70/100 (Fair)",
+      "status": "done",
+      "timestamp": "2026-12-04T17:59:09.275066+00:00"
+    },
+    {
+      "step": "eda",
+      "message": "Generating interactive Plotly EDA charts and summary tables",
+      "status": "info",
+      "timestamp": "2026-12-04T17:59:09.275066+00:00"
+    },
+    {
+      "step": "eda",
+      "message": "Generated 6 EDA charts",
+      "status": "done",
+      "timestamp": "2026-12-04T17:59:09.897009+00:00"
+    },
+    {
+      "step": "cleaning_agent",
+      "message": "Data Cleaning Agent preparing pre-approval plan",
+      "status": "info",
+      "timestamp": "2026-12-04T17:59:09.897009+00:00"
+    },
+    {
+      "step": "cleaning_agent",
+      "message": "Cleaning plan ready (raw data untouched)",
+      "status": "done",
+      "timestamp": "2026-12-04T17:59:09.903008+00:00"
+    },
+    {
+      "step": "checkpoint",
+      "message": "Waiting for human pre-transform approval",
+      "status": "waiting",
+      "timestamp": "2026-12-04T17:59:09.903008+00:00"
+    },
+    {
+      "step": "approved",
+      "message": "Human approved pre-transform cleaning plan",
+      "status": "done",
+      "timestamp": "2026-12-04T17:59:09.908088+00:00"
+    },
+    {
+      "step": "preprocessing",
+      "message": "Applying approved cleaning, split, and fit-on-train pipeline",
+      "status": "info",
+      "timestamp": "2026-12-04T17:59:09.908088+00:00"
+    },
+    {
+      "step": "preprocessing",
+      "message": "Split 480 train / 120 test (balance=class_weight)",
+      "status": "done",
+      "timestamp": "2026-12-04T17:59:09.951249+00:00"
+    },
+    {
+      "step": "post_validate",
+      "message": "Running Pandera post-cleaning validation",
+      "status": "info",
+      "timestamp": "2026-12-04T17:59:09.951249+00:00"
+    },
+    {
+      "step": "post_validate",
+      "message": "Post-validation passed (7 features, 0 NaNs)",
+      "status": "done",
+      "timestamp": "2026-12-04T17:59:09.967247+00:00"
+    }
+  ]
+}

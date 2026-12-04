@@ -48,7 +48,7 @@ def test_full_api_flow():
     r = client.post("/api/runs", files={"file": ("d.csv", csv)}, data={"target": "churn"}).json()
     assert r["status"] == "waiting_approval", r
     assert r["plan"]["suggested_cities"][:3] == ["delhi", "mumbai", "pune"]
-    done = client.post(f"/api/runs/{r['run_id']}/approve", json={}).json()
+    done = client.post(f"/api/runs/{r['run_id']}/approve", json={"train_baseline": True}).json()
     assert done["status"] == "done", done
     assert done["metrics"]["roc_auc"] > 0.6
     print(done["metrics"])

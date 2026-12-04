@@ -1,7 +1,11 @@
-"""Orchestrator (Supervisor) Agent: coordinates Phase 1A validation, quality, EDA, and cleaning plan."""
+"""Orchestrator (Supervisor) Agent: coordinates Phase 1A (pre-approval) and Phase 1B (post-approval)."""
+import importlib.metadata
+import json
+import sys
 from pathlib import Path
+import joblib
 from app.agents import cleaning_agent, eda_agent, quality_agent
-from app.pipeline import cleaning, validation
+from app.pipeline import cleaning, modeling, preprocessing, validation
 from app.state import RunState
 
 
@@ -105,3 +109,96 @@ def revise_phase1a(
     state.status = "waiting_approval"
     state.add_event("checkpoint", "Updated cleaning plan ready for approval", status="waiting")
     return state
+
+
+def _package_versions() -> dict[str, str]:
+    pkgs = ["pandas", "scikit-learn", "feature-engine", "imbalanced-learn", "pandera", "rapidfuzz"]
+    versions = {"python": sys.version.split()[0]}
+    for p in pkgs:
+        try:
+            versions[p] = importlib.metadata.version(p)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    return versions
+
+
+def run_phase1b(state: RunState, out_dir: Path, train_baseline: bool = False) -> RunState:
+    """Execute Phase 1B after approval: clean, split, fit-on-train pipeline, post-validate, and save artifacts."""
+    state.status = "running"
+    try:
+        state.add_event("preprocessing", "Applying approved cleaning, split, and fit-on-train pipeline")
+        res = preprocessing.run_preprocessing(
+            state.df,
+            target=state.target,
+            problem_type=state.problem_type,
+            cleaning_plan=state.cleaning_plan,
+            canonical_lists=state.canonical_lists,
+        )
+        state.clean_diff = res["clean_diff"]
+        state.split_info = res["split_info"]
+        state.add_event(
+            "preprocessing",
+            f"Split {res['split_info']['train_rows_after_balance']} train / {res['split_info']['test_rows']} test "
+            f"(balance={res['split_info']['balance_strategy']})",
+            status="done",
+        )
+
+        state.add_event("post_validate", "Running Pandera post-cleaning validation")
+        validation.validate_after(res["cleaned_df"], state.target)
+        state.post_validation = validation.validate_transformed(res["X_train_ready"], res["X_test_ready"])
+        state.add_event(
+            "post_validate",
+            f"Post-validation passed ({state.post_validation['feature_count']} features, 0 NaNs)",
+            status="done",
+        )
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        files = {
+            "X_train_ready": out_dir / "X_train_ready.csv",
+            "X_test_ready": out_dir / "X_test_ready.csv",
+            "prep_pipeline": out_dir / "prep_pipeline.joblib",
+            "run_log": out_dir / "run_log.json",
+        }
+        res["X_train_ready"].to_csv(files["X_train_ready"], index=False)
+        res["X_test_ready"].to_csv(files["X_test_ready"], index=False)
+        if res["y_train_ready"] is not None:
+            files["y_train"] = out_dir / "y_train.csv"
+            files["y_test"] = out_dir / "y_test.csv"
+            res["y_train_ready"].to_csv(files["y_train"], index=False)
+            res["y_test_ready"].to_csv(files["y_test"], index=False)
+
+        joblib.dump(res["pipeline"], files["prep_pipeline"])
+
+        if train_baseline and state.problem_type == "classification" and state.target:
+            X_tr, X_te, y_tr, y_te = modeling.split(res["cleaned_df"], state.target)
+            base_pipe, metrics = modeling.train_and_score(X_tr, X_te, y_tr, y_te)
+            state.metrics = metrics
+            files["pipeline"] = out_dir / "pipeline.joblib"
+            joblib.dump(base_pipe, files["pipeline"])
+
+        for key, path in files.items():
+            state.artifacts[key] = str(path)
+
+        run_log = {
+            "run_id": state.run_id,
+            "problem_type": state.problem_type,
+            "goal": state.goal,
+            "target": state.target,
+            "versions": _package_versions(),
+            "cleaning_plan": state.cleaning_plan,
+            "canonical_lists": state.canonical_lists,
+            "clean_diff": state.clean_diff,
+            "split_info": state.split_info,
+            "post_validation": state.post_validation,
+            "events": state.events,
+        }
+        files["run_log"].write_text(json.dumps(run_log, indent=2), encoding="utf-8")
+
+        state.status = "done"
+        state.add_event("handoff", "Phase 1B complete — cleaned datasets & pipeline ready for training", status="done")
+        return state
+    except Exception as exc:
+        state.status = "failed"
+        state.error = str(exc)
+        state.add_event("failed", f"Phase 1B failed: {exc}", status="error")
+        return state

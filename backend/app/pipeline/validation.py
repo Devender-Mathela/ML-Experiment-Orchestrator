@@ -35,10 +35,12 @@ def detect_problem_type(df: pd.DataFrame, target: str | None, goal: str = "") ->
     if not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
         return "classification"
 
-    # Integer-like numeric targets with low cardinality are classification; continuous targets are regression
-    is_discrete = bool((s % 1 == 0).all()) and s.nunique() <= 20
+    # Explicit regression goals take priority; otherwise low-cardinality integers are classification
     goal_lower = goal.lower()
-    if any(k in goal_lower for k in ("regress", "rmse", "mae", "r2", "price", "amount")) and not is_discrete:
+    if any(k in goal_lower for k in ("regress", "rmse", "mae", "r2")):
+        return "regression"
+    is_discrete = bool((s % 1 == 0).all()) and s.nunique() <= 20
+    if any(k in goal_lower for k in ("price", "amount")) and not is_discrete:
         return "regression"
     return "classification" if is_discrete else "regression"
 
@@ -67,14 +69,49 @@ def validate_before(df: pd.DataFrame, target: str | None = None, goal: str = "")
     return detect_problem_type(df, target, goal)
 
 
-def validate_after(df: pd.DataFrame, target: str | None, city_col: str | None, cities: list[str]) -> None:
-    """Raise if the cleaned data still has problems."""
+def validate_after(
+    df: pd.DataFrame,
+    target: str | None,
+    city_col: str | None = None,
+    cities: list[str] | None = None,
+) -> None:
+    """Raise if the cleaned data still has problems (duplicates, null target, or invalid canonical values)."""
     columns = {}
     if target:
         columns[target] = pa.Column(nullable=False)
-    if city_col:
+    if city_col and cities:
         columns[city_col] = pa.Column(checks=pa.Check.isin(cities), nullable=True)
     pa.DataFrameSchema(
         columns,
         checks=pa.Check(lambda d: not d.duplicated().any(), error="duplicates remain"),
     ).validate(df)
+
+
+def validate_transformed(X_train: pd.DataFrame, X_test: pd.DataFrame) -> dict:
+    """Validate final train/test feature matrices with Pandera: non-empty, matching columns, 0 NaNs, finite."""
+    if X_train.empty or X_test.empty:
+        raise ValueError("transformed train/test dataset cannot be empty")
+    if list(X_train.columns) != list(X_test.columns):
+        raise ValueError("train and test feature columns do not match")
+
+    schema = pa.DataFrameSchema(
+        {
+            col: pa.Column(
+                nullable=False,
+                checks=pa.Check(lambda s: s.map(pd.api.types.is_number).all() and (s.abs() < float("inf")).all(),
+                                error=f"non-finite values in '{col}'"),
+            )
+            for col in X_train.columns
+        },
+        checks=pa.Check(lambda d: not d.isna().any().any(), error="NaN values remain after preprocessing"),
+    )
+    schema.validate(X_train)
+    schema.validate(X_test)
+    return {
+        "passed": True,
+        "train_rows": int(len(X_train)),
+        "test_rows": int(len(X_test)),
+        "feature_count": int(X_train.shape[1]),
+        "feature_names": list(X_train.columns),
+        "null_count": 0,
+    }

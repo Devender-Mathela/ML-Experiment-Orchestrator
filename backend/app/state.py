@@ -22,6 +22,11 @@ class RunState:
     canonical_lists: dict[str, list[str]] = field(default_factory=dict)
     revision_notes: list[str] = field(default_factory=list)
 
+    # Phase 1B outputs (after human approval)
+    clean_diff: dict[str, Any] = field(default_factory=dict)
+    split_info: dict[str, Any] = field(default_factory=dict)
+    post_validation: dict[str, Any] = field(default_factory=dict)
+
     # Tracking, logs, and artifacts
     events: list[dict[str, Any]] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
@@ -55,6 +60,9 @@ class RunState:
             "cleaning_plan": self.cleaning_plan,
             "canonical_lists": self.canonical_lists,
             "revision_notes": self.revision_notes,
+            "clean_diff": self.clean_diff,
+            "split_info": self.split_info,
+            "post_validation": self.post_validation,
             "events": self.events,
             "metrics": self.metrics,
             "log": self.log,

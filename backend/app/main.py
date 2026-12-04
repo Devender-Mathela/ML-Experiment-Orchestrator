@@ -6,7 +6,7 @@ from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -35,6 +35,19 @@ class Approval(BaseModel):
     cities: list[str] | None = None
     canonical_lists: dict[str, list[str]] | None = None
     apply_transforms: bool = True
+    train_baseline: bool = False
+
+
+DOWNLOADABLE_ARTIFACTS = {
+    "X_train_ready",
+    "X_test_ready",
+    "y_train",
+    "y_test",
+    "prep_pipeline",
+    "pipeline",
+    "run_log",
+    "profile_html",
+}
 
 
 def _get(run_id: str) -> RunState:
@@ -141,12 +154,20 @@ def approve(run_id: str, body: Approval):
         state.status = "approved"
         return state.to_view()
 
-    try:
-        runner.part2_after_approval(state, cities)
-    except Exception as exc:
-        state.status, state.error = "failed", str(exc)
-        state.add_event("failed", f"FAILED: {exc}", status="error")
+    orchestrator.run_phase1b(state, runner.run_dir(state), train_baseline=body.train_baseline)
     return state.to_view()
+
+
+@app.get("/api/runs/{run_id}/download/{artifact_name}")
+def download_artifact(run_id: str, artifact_name: str):
+    """Download a saved Phase 1A/1B artifact (CSV, joblib pipeline, run_log, or profile HTML)."""
+    if artifact_name not in DOWNLOADABLE_ARTIFACTS:
+        raise HTTPException(404, "unknown artifact")
+    state = _get(run_id)
+    path = state.artifacts.get(artifact_name)
+    if not path or not Path(path).exists():
+        raise HTTPException(404, "artifact not available")
+    return FileResponse(path, filename=Path(path).name)
 
 
 if FRONTEND_DIR.exists():
