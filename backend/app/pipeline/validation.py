@@ -1,4 +1,5 @@
 """Step 2: Pandera input validation (before/after) and problem-type detection."""
+from pathlib import Path
 import io
 import pandas as pd
 import pandera.pandas as pa
@@ -115,3 +116,20 @@ def validate_transformed(X_train: pd.DataFrame, X_test: pd.DataFrame) -> dict:
         "feature_names": list(X_train.columns),
         "null_count": 0,
     }
+
+
+def validate_training_ready(state) -> str:
+    """Ensure Phase 1B completed and ready datasets/pipeline exist before Phase 2 training."""
+    if not state.post_validation.get("passed"):
+        raise ValueError("Phase 1B post-validation has not passed yet")
+    if state.problem_type not in {"classification", "regression", "clustering"}:
+        raise ValueError(f"unsupported problem_type '{state.problem_type}'")
+
+    required = ["X_train_ready", "X_test_ready", "prep_pipeline"]
+    if state.problem_type != "clustering":
+        required.extend(["y_train", "y_test"])
+    for key in required:
+        path = state.artifacts.get(key)
+        if not path or not Path(path).exists():
+            raise ValueError(f"missing Phase 1B artifact: {key}")
+    return state.problem_type

@@ -225,4 +225,6 @@ __marimo__/
 # Generated ML experiment runs
 runs/
 backend/runs/
+mlruns/
+backend/mlruns/
 

@@ -27,6 +27,25 @@ class RunState:
     split_info: dict[str, Any] = field(default_factory=dict)
     post_validation: dict[str, Any] = field(default_factory=dict)
 
+    # Phase 2 outputs (model training, tuning, evaluation & insights)
+    model_plan: dict[str, Any] = field(default_factory=dict)
+    target_metric: Optional[str] = None
+    target_threshold: Optional[float] = None
+    leaderboard: list[dict[str, Any]] = field(default_factory=list)
+    best_model_name: Optional[str] = None
+    best_params: dict[str, Any] = field(default_factory=dict)
+    test_metrics: dict[str, Any] = field(default_factory=dict)
+    retry_count: int = 0
+    shap_summary: dict[str, Any] = field(default_factory=dict)
+    insights_report: str = ""
+    eval_charts: dict[str, Any] = field(default_factory=dict)
+    mlflow_run_id: Optional[str] = None
+    deploy_approved: bool = False
+
+    # LLM & Tavily research metadata
+    reasoning: str = ""
+    web_research: list[dict[str, Any]] = field(default_factory=list)
+
     # Tracking, logs, and artifacts
     events: list[dict[str, Any]] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
@@ -63,6 +82,20 @@ class RunState:
             "clean_diff": self.clean_diff,
             "split_info": self.split_info,
             "post_validation": self.post_validation,
+            "model_plan": self.model_plan,
+            "target_metric": self.target_metric,
+            "target_threshold": self.target_threshold,
+            "leaderboard": self.leaderboard,
+            "best_model_name": self.best_model_name,
+            "best_params": self.best_params,
+            "test_metrics": self.test_metrics,
+            "retry_count": self.retry_count,
+            "shap_summary": self.shap_summary,
+            "insights_report": self.insights_report,
+            "mlflow_run_id": self.mlflow_run_id,
+            "deploy_approved": self.deploy_approved,
+            "reasoning": self.reasoning,
+            "web_research": self.web_research,
             "events": self.events,
             "metrics": self.metrics,
             "log": self.log,

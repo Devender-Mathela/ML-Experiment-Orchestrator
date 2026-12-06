@@ -2,16 +2,17 @@ const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:8000" 
 
 let currentRunId = null;
 let currentEda = null;
+let currentInsights = null;
 
 const el = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 function setStatusBadge(status) {
   const badge = el("status-badge");
-  badge.textContent = status.replace("_", " ");
+  badge.textContent = status.replace(/_/g, " ");
   badge.className = "badge " + (
-    status === "waiting_approval" ? "badge-waiting" :
-    status === "approved" || status === "done" ? "badge-approved" :
+    status === "waiting_approval" || status === "waiting_deploy_approval" ? "badge-waiting" :
+    status === "approved" || status === "done" || status === "deployed" ? "badge-approved" :
     status === "rejected" || status === "failed" ? "badge-rejected" : "badge-idle"
   );
 }
@@ -158,6 +159,13 @@ function renderHitlPlan(run) {
   if (p.notes_applied?.length) {
     items.push(["Notes Applied", esc(p.notes_applied.join(" | "))]);
   }
+  if (run.reasoning || p.reasoning) {
+    items.push(["LLM Reasoning", esc(run.reasoning || p.reasoning)]);
+  }
+  if ((run.web_research || p.web_research || []).length) {
+    const cites = (run.web_research || p.web_research).map((w) => `<a href="${esc(w.url)}" target="_blank" rel="noopener">${esc(w.title || w.url)}</a>`).join(" · ");
+    items.push(["Tavily Web Research", cites]);
+  }
   el("plan-summary").innerHTML = items
     .map(([title, desc]) => `<div class="plan-item"><strong>${title}</strong>${desc}</div>`)
     .join("");
@@ -231,6 +239,69 @@ function renderHandoff(run) {
     .join("");
 }
 
+function selectEvalTab(tabKey) {
+  document.querySelectorAll("#eval-tabs .tab-btn").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tab === tabKey)
+  );
+  const fig = (currentInsights?.eval_charts || {})[tabKey];
+  if (fig) Plotly.newPlot(el("eval-chart"), fig.data, fig.layout, { responsive: true });
+}
+
+function renderPhase2(run, insights) {
+  el("leaderboard-section").classList.remove("hidden");
+  el("insights-section").classList.remove("hidden");
+  el("deploy-section").classList.remove("hidden");
+
+  el("mlflow-pill").textContent = run.mlflow_run_id ? `MLflow: ${run.mlflow_run_id.slice(0, 8)}` : "MLflow";
+
+  const tm = run.test_metrics || {};
+  const metricEntries = Object.entries(tm).filter(([, v]) => v !== null && typeof v !== "object");
+  metricEntries.unshift(["Winner", run.best_model_name || "-"], ["Retries", run.retry_count ?? 0]);
+  el("test-metrics-grid").innerHTML = metricEntries
+    .map(([k, v]) => `<div class="stat-card"><div class="stat-label">${esc(k)}</div><div class="stat-val">${esc(v)}</div></div>`)
+    .join("");
+
+  const rows = (run.leaderboard || []).map((r, i) =>
+    `<tr><td>${i + 1}</td><td>${esc(r.model_name)}</td><td>${esc(r.stage)}</td><td>${r.cv_score}</td><td><code>${esc(JSON.stringify(r.params || {}))}</code></td></tr>`
+  ).join("");
+  el("leaderboard-table").innerHTML = `<table><tr><th>#</th><th>Model</th><th>Stage</th><th>CV (${esc(run.target_metric)})</th><th>Params</th></tr>${rows}</table>`;
+
+  currentInsights = insights || { eval_charts: {} };
+  el("insights-report").textContent = run.insights_report || "";
+
+  const chartLabels = {
+    confusion_matrix: "Confusion Matrix",
+    roc_curve: "ROC Curve",
+    predicted_vs_actual: "Predicted vs Actual",
+    cluster_scatter: "Clusters (PCA)",
+    shap_importance: "SHAP Drivers",
+  };
+  const tabs = Object.keys(currentInsights.eval_charts || {}).map((k) => [k, chartLabels[k] || k]);
+  el("eval-tabs").innerHTML = tabs
+    .map(([k, label]) => `<button type="button" class="tab-btn" data-tab="${k}">${label}</button>`)
+    .join("");
+  el("eval-tabs").querySelectorAll(".tab-btn").forEach((b) =>
+    b.addEventListener("click", () => selectEvalTab(b.dataset.tab))
+  );
+  if (tabs.length) selectEvalTab(tabs[0][0]);
+
+  if (run.status === "deployed") {
+    el("deploy-revise-btn").disabled = true;
+    el("deploy-approve-btn").disabled = true;
+    el("deployed-box").classList.remove("hidden");
+    el("full-model-download").innerHTML = `<a class="btn-download" href="${API_BASE}/api/runs/${esc(run.run_id)}/download/full_model" download="full_model.joblib">Download full_model.joblib</a>`;
+    if (!el("predict-input").value.trim() && currentEda?.tables?.preview_rows?.length) {
+      const sample = { ...currentEda.tables.preview_rows[0] };
+      if (run.target) delete sample[run.target];
+      el("predict-input").value = JSON.stringify(sample);
+    }
+  } else {
+    el("deploy-revise-btn").disabled = false;
+    el("deploy-approve-btn").disabled = false;
+    el("deployed-box").classList.add("hidden");
+  }
+}
+
 async function applyRunView(run, loadCharts = true) {
   currentRunId = run.run_id;
   setStatusBadge(run.status);
@@ -242,6 +313,9 @@ async function applyRunView(run, loadCharts = true) {
     el("eda-section").classList.add("hidden");
     el("hitl-section").classList.add("hidden");
     el("handoff-section").classList.add("hidden");
+    el("leaderboard-section").classList.add("hidden");
+    el("insights-section").classList.add("hidden");
+    el("deploy-section").classList.add("hidden");
     showBanner("approved-banner", "");
     showBanner("error-banner", run.error || "Run rejected during validation.");
     return;
@@ -252,21 +326,32 @@ async function applyRunView(run, loadCharts = true) {
   if (loadCharts) await loadEda(run.run_id);
   renderHitlPlan(run);
 
-  if (run.status === "approved" || run.status === "done") {
+  const isPhase1Done = ["approved", "done", "waiting_deploy_approval", "deployed"].includes(run.status);
+  if (isPhase1Done) {
     showBanner(
       "approved-banner",
-      run.status === "done"
-        ? "Phase 1B complete! Cleaned datasets & preprocessing pipeline are validated and ready for training."
-        : "Plan & canonical lists approved!"
+      run.status === "deployed"
+        ? "Model approved & packaged as full_model.joblib!"
+        : "Phase 1B complete! Cleaned datasets & preprocessing pipeline are validated and ready for training."
     );
     el("revise-btn").disabled = true;
     el("approve-btn").disabled = true;
-    if (run.status === "done") renderHandoff(run);
+    if (run.status !== "approved") renderHandoff(run);
   } else {
     el("handoff-section").classList.add("hidden");
     showBanner("approved-banner", "");
     el("revise-btn").disabled = false;
     el("approve-btn").disabled = false;
+  }
+
+  if (run.status === "waiting_deploy_approval" || run.status === "deployed") {
+    const insRes = await fetch(`${API_BASE}/api/runs/${run.run_id}/insights`);
+    const insights = insRes.ok ? await insRes.json() : { eval_charts: {} };
+    renderPhase2(run, insights);
+  } else {
+    el("leaderboard-section").classList.add("hidden");
+    el("insights-section").classList.add("hidden");
+    el("deploy-section").classList.add("hidden");
   }
 }
 
@@ -280,7 +365,8 @@ el("upload-form").addEventListener("submit", async (e) => {
   btn.textContent = "Analyzing...";
   showBanner("error-banner", "");
   showBanner("approved-banner", "");
-  showHitlStatus("");
+  showStatus("hitl-status", "");
+  showStatus("deploy-status", "");
   el("profile-frame").dataset.loaded = "";
 
   const fd = new FormData();
@@ -292,6 +378,7 @@ el("upload-form").addEventListener("submit", async (e) => {
     const res = await fetch(`${API_BASE}/api/runs`, { method: "POST", body: fd });
     const run = await res.json();
     await applyRunView(run, true);
+    refreshHistory();
     if (run.run_id) subscribeEvents(run.run_id);
   } catch (err) {
     showBanner("error-banner", `Request failed: ${err.message}`);
@@ -301,18 +388,18 @@ el("upload-form").addEventListener("submit", async (e) => {
   }
 });
 
-function showHitlStatus(text, isError = false) {
-  const box = el("hitl-status");
+function showStatus(id, text, isError = false) {
+  const box = el(id);
   box.textContent = text;
   box.className = "banner" + (text ? (isError ? " banner-error" : " banner-success") : " hidden");
 }
 
-async function postAction(url, body, btn, busyLabel, successMsg) {
+async function postAction(url, body, btn, busyLabel, successMsg, statusId = "hitl-status") {
   const origLabel = btn.textContent;
   let ok = false;
   btn.disabled = true;
   btn.textContent = busyLabel;
-  showHitlStatus("");
+  showStatus(statusId, "");
   try {
     const res = await fetch(url, {
       method: "POST",
@@ -325,16 +412,16 @@ async function postAction(url, body, btn, busyLabel, successMsg) {
         ? "Run not found (server may have reloaded). Please re-upload your CSV."
         : (data.detail || `Request failed (${res.status})`);
       showBanner("error-banner", msg);
-      showHitlStatus(msg, true);
+      showStatus(statusId, msg, true);
       return;
     }
     await applyRunView(data, false);
     ok = true;
-    if (successMsg) showHitlStatus(successMsg(data), false);
+    if (successMsg) showStatus(statusId, successMsg(data), false);
   } catch (err) {
     const msg = `Request failed: ${err.message}`;
     showBanner("error-banner", msg);
-    showHitlStatus(msg, true);
+    showStatus(statusId, msg, true);
   } finally {
     btn.textContent = origLabel;
     if (!ok) btn.disabled = false;
@@ -367,8 +454,96 @@ el("approve-btn").addEventListener("click", async () => {
       canonical_lists: readCanonicalInputs(),
       apply_transforms: true,
       train_baseline: false,
+      auto_train: Boolean(el("auto-train-check")?.checked),
     },
     el("approve-btn"),
     "Applying..."
   );
+  refreshHistory();
+});
+
+async function refreshHistory() {
+  const sel = el("history-select");
+  if (!sel) return;
+  try {
+    const res = await fetch(`${API_BASE}/api/runs`);
+    if (!res.ok) return;
+    const rows = await res.json();
+    sel.innerHTML = `<option value="">Recent runs (${rows.length})...</option>` +
+      rows.map((r) => `<option value="${esc(r.run_id)}">${esc(r.run_id)} · ${esc(r.problem_type || "?")} · ${esc(r.status)}</option>`).join("");
+  } catch (_) {}
+}
+
+el("load-run-btn")?.addEventListener("click", async () => {
+  const rid = el("history-select")?.value;
+  if (!rid) return;
+  const res = await fetch(`${API_BASE}/api/runs/${rid}`);
+  if (!res.ok) return;
+  el("profile-frame").dataset.loaded = "";
+  await applyRunView(await res.json(), true);
+});
+
+refreshHistory();
+
+el("train-btn").addEventListener("click", async () => {
+  if (!currentRunId) return;
+  const threshVal = el("train-threshold").value.trim();
+  await postAction(
+    `${API_BASE}/api/runs/${currentRunId}/train`,
+    {
+      target_metric: el("train-metric").value || null,
+      target_threshold: threshVal ? Number(threshVal) : null,
+      n_trials: 12,
+    },
+    el("train-btn"),
+    "Training & Tuning..."
+  );
+});
+
+el("deploy-revise-btn").addEventListener("click", async () => {
+  if (!currentRunId) return;
+  await postAction(
+    `${API_BASE}/api/runs/${currentRunId}/deploy-request-changes`,
+    { feedback: el("deploy-feedback").value.trim(), n_trials: 16 },
+    el("deploy-revise-btn"),
+    "Retraining...",
+    () => {
+      el("deploy-feedback").value = "";
+      return "Phase 2 retrained with updated tuning trials.";
+    },
+    "deploy-status"
+  );
+});
+
+el("deploy-approve-btn").addEventListener("click", async () => {
+  if (!currentRunId) return;
+  await postAction(
+    `${API_BASE}/api/runs/${currentRunId}/deploy-approve`,
+    {},
+    el("deploy-approve-btn"),
+    "Packaging...",
+    () => "Model approved and packaged as full_model.joblib!",
+    "deploy-status"
+  );
+});
+
+el("predict-btn").addEventListener("click", async () => {
+  if (!currentRunId) return;
+  try {
+    const record = JSON.parse(el("predict-input").value);
+    const res = await fetch(`${API_BASE}/api/runs/${currentRunId}/predict`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ record }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showBanner("predict-output", data.detail || `Prediction failed (${res.status})`);
+      return;
+    }
+    const probText = data.probability !== undefined ? ` (probability: ${data.probability})` : "";
+    showBanner("predict-output", `Prediction: ${data.prediction}${probText}`);
+  } catch (err) {
+    showBanner("predict-output", `Invalid JSON or request error: ${err.message}`);
+  }
 });

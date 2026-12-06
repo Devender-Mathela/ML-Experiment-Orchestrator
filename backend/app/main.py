@@ -2,19 +2,21 @@
 import json
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
+import joblib
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app.agents import orchestrator
+from app import db
+from app.agents import eda_agent, orchestrator
 from app.pipeline import runner, validation
 from app.state import RunState
 
-app = FastAPI(title="ML Experiment Orchestrator - Phase 1A")
+app = FastAPI(title="ML Experiment Orchestrator - LangGraph + Postgres")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -36,6 +38,24 @@ class Approval(BaseModel):
     canonical_lists: dict[str, list[str]] | None = None
     apply_transforms: bool = True
     train_baseline: bool = False
+    auto_train: bool = False
+
+
+class TrainRequest(BaseModel):
+    target_metric: str | None = None
+    target_threshold: float | None = None
+    n_trials: int = 12
+
+
+class DeployRevisionRequest(BaseModel):
+    feedback: str = ""
+    target_metric: str | None = None
+    target_threshold: float | None = None
+    n_trials: int = 16
+
+
+class PredictRequest(BaseModel):
+    record: dict[str, Any]
 
 
 DOWNLOADABLE_ARTIFACTS = {
@@ -45,12 +65,18 @@ DOWNLOADABLE_ARTIFACTS = {
     "y_test",
     "prep_pipeline",
     "pipeline",
+    "best_model",
+    "full_model",
     "run_log",
     "profile_html",
 }
 
 
 def _get(run_id: str) -> RunState:
+    if run_id not in RUNS:
+        loaded = db.load_run(run_id)
+        if loaded is not None:
+            RUNS[run_id] = loaded
     if run_id not in RUNS:
         raise HTTPException(404, "run not found")
     return RUNS[run_id]
@@ -59,6 +85,25 @@ def _get(run_id: str) -> RunState:
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/api/runs")
+def list_all_runs():
+    """Return recent run history from Postgres (or in-memory fallback)."""
+    rows = db.list_runs()
+    if rows:
+        return rows
+    return [
+        {
+            "run_id": s.run_id,
+            "status": s.status,
+            "problem_type": s.problem_type,
+            "goal": s.goal,
+            "target": s.target,
+            "updated_at": None,
+        }
+        for s in reversed(list(RUNS.values()))
+    ]
 
 
 @app.post("/api/runs")
@@ -77,6 +122,7 @@ async def create_run(
         state = RunState(run_id=run_id, target=clean_target, goal=goal, status="rejected", error=str(exc))
         state.add_event("rejected", f"Run rejected: {exc}", status="error")
         RUNS[run_id] = state
+        db.save_run(state)
         return state.to_view()
 
     state = RunState(run_id=run_id, target=clean_target, goal=goal, df=df)
@@ -115,8 +161,10 @@ def get_profile(run_id: str):
 
 @app.get("/api/runs/{run_id}/eda")
 def get_eda(run_id: str):
-    """Return Plotly EDA chart specs and summary tables."""
+    """Return Plotly EDA chart specs and summary tables (regenerates from raw CSV if reloaded)."""
     state = _get(run_id)
+    if not state.eda_charts and state.df is not None:
+        state.eda_charts = eda_agent.generate_eda(state.df, target=state.target, problem_type=state.problem_type)
     if not state.eda_charts:
         raise HTTPException(404, "EDA results not available")
     return state.eda_charts
@@ -146,16 +194,110 @@ def approve(run_id: str, body: Approval):
     city_col = state.plan.get("city_column")
     cities = body.cities or state.canonical_lists.get(city_col or "", []) or state.plan.get("suggested_cities", [])
     if city_col and cities:
-        state.canonical_lists[city_col] = cities
-
-    state.add_event("approved", "Human approved pre-transform cleaning plan", status="done")
+        merged_canon = dict(state.canonical_lists)
+        merged_canon[city_col] = cities
+    else:
+        merged_canon = dict(state.canonical_lists)
 
     if not body.apply_transforms:
-        state.status = "approved"
+        orchestrator.approve_plan_only(state, canonical_lists=merged_canon)
         return state.to_view()
 
-    orchestrator.run_phase1b(state, runner.run_dir(state), train_baseline=body.train_baseline)
+    orchestrator.run_phase1b(
+        state,
+        runner.run_dir(state),
+        train_baseline=body.train_baseline,
+        auto_train=body.auto_train,
+        canonical_lists=merged_canon,
+    )
     return state.to_view()
+
+
+@app.post("/api/runs/{run_id}/train")
+def train_phase2(run_id: str, body: TrainRequest):
+    """Run Phase 2 model benchmark, Optuna tuning, eval/retry loop, SHAP insights, and MLflow logging."""
+    state = _get(run_id)
+    try:
+        orchestrator.run_phase2(
+            state,
+            runner.run_dir(state),
+            target_metric=body.target_metric,
+            target_threshold=body.target_threshold,
+            n_trials=body.n_trials,
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return state.to_view()
+
+
+@app.get("/api/runs/{run_id}/leaderboard")
+def get_leaderboard(run_id: str):
+    """Return Phase 2 model leaderboard and winning test metrics."""
+    state = _get(run_id)
+    if not state.leaderboard:
+        raise HTTPException(404, "leaderboard not available")
+    return {
+        "leaderboard": state.leaderboard,
+        "best_model_name": state.best_model_name,
+        "best_params": state.best_params,
+        "target_metric": state.target_metric,
+        "test_metrics": state.test_metrics,
+        "retry_count": state.retry_count,
+    }
+
+
+@app.get("/api/runs/{run_id}/insights")
+def get_insights(run_id: str):
+    """Return SHAP attributions, evaluation/SHAP Plotly charts, and plain-English report."""
+    state = _get(run_id)
+    if not state.insights_report:
+        raise HTTPException(404, "insights not available")
+    return {
+        "shap_summary": state.shap_summary,
+        "insights_report": state.insights_report,
+        "eval_charts": state.eval_charts,
+        "mlflow_run_id": state.mlflow_run_id,
+    }
+
+
+@app.post("/api/runs/{run_id}/deploy-request-changes")
+def deploy_request_changes(run_id: str, body: DeployRevisionRequest):
+    """Re-run Phase 2 training/tuning with human feedback before packaging."""
+    state = _get(run_id)
+    try:
+        orchestrator.revise_phase2(
+            state,
+            runner.run_dir(state),
+            feedback=body.feedback,
+            target_metric=body.target_metric,
+            target_threshold=body.target_threshold,
+            n_trials=body.n_trials,
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return state.to_view()
+
+
+@app.post("/api/runs/{run_id}/deploy-approve")
+def deploy_approve(run_id: str):
+    """Human final deploy approval: bundles prep_pipeline + best_model into full_model.joblib."""
+    state = _get(run_id)
+    try:
+        orchestrator.approve_deploy(state, runner.run_dir(state))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return state.to_view()
+
+
+@app.post("/api/runs/{run_id}/predict")
+def predict_one(run_id: str, body: PredictRequest):
+    """Run live raw-row inference using the approved full_model.joblib bundle."""
+    state = _get(run_id)
+    full_path = state.artifacts.get("full_model")
+    if not state.deploy_approved or not full_path or not Path(full_path).exists():
+        raise HTTPException(409, "model is not deploy-approved yet")
+    bundle = joblib.load(full_path)
+    return orchestrator.predict_record(bundle, body.record)
 
 
 @app.get("/api/runs/{run_id}/download/{artifact_name}")

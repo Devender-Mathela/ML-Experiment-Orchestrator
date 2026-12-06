@@ -20,7 +20,15 @@
   <main class="container">
     <!-- 1. Upload & Goal -->
     <section class="card">
-      <h2>1. Upload Dataset &amp; Goal</h2>
+      <div class="section-head">
+        <h2>1. Upload Dataset &amp; Goal</h2>
+        <div class="history-bar">
+          <select id="history-select" aria-label="Load previous run">
+            <option value="">Recent runs...</option>
+          </select>
+          <button id="load-run-btn" type="button" class="btn btn-secondary">Load Run</button>
+        </div>
+      </div>
       <form id="upload-form" class="upload-grid">
         <label class="field">
           <span>CSV File</span>
@@ -99,6 +107,7 @@
           <textarea id="feedback-input" rows="2" placeholder="Describe changes you want the Cleaning Agent to make..."></textarea>
         </label>
         <div class="hitl-buttons">
+          <label class="inline-check"><input id="auto-train-check" type="checkbox" /> Auto-run Phase 2 after approval</label>
           <button id="revise-btn" type="button" class="btn btn-secondary">Request Changes</button>
           <button id="approve-btn" type="button" class="btn btn-approve">Approve Plan &amp; Canonical List</button>
         </div>
@@ -116,6 +125,75 @@
       <div class="download-block">
         <strong>Ready Artifacts (Phase 2 Handoff)</strong>
         <div id="download-links" class="download-row"></div>
+      </div>
+      <div class="phase2-launch">
+        <label class="field">
+          <span>Target Metric <small>(optional)</small></span>
+          <select id="train-metric">
+            <option value="">Auto from Goal</option>
+            <option value="f1">F1 (Classification)</option>
+            <option value="roc_auc">ROC-AUC (Classification)</option>
+            <option value="accuracy">Accuracy (Classification)</option>
+            <option value="rmse">RMSE (Regression)</option>
+            <option value="r2">R2 (Regression)</option>
+            <option value="silhouette">Silhouette (Clustering)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Target Score <small>(optional retry cutoff)</small></span>
+          <input id="train-threshold" type="number" step="0.05" placeholder="e.g. 0.70" />
+        </label>
+        <div class="actions-end">
+          <button id="train-btn" type="button" class="btn btn-primary">Train &amp; Tune Models (Phase 2)</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. Phase 2 Leaderboard -->
+    <section id="leaderboard-section" class="card hidden">
+      <div class="section-head">
+        <h2>7. Model Leaderboard &amp; Test Evaluation</h2>
+        <span id="mlflow-pill" class="pill"></span>
+      </div>
+      <div id="test-metrics-grid" class="stats-grid"></div>
+      <div id="leaderboard-table"></div>
+    </section>
+
+    <!-- 8. Evaluation Charts & SHAP Insights -->
+    <section id="insights-section" class="card hidden">
+      <div class="section-head">
+        <h2>8. Evaluation Charts, SHAP Drivers &amp; Insights</h2>
+        <div class="tab-bar" id="eval-tabs"></div>
+      </div>
+      <div id="eval-chart" class="chart-box"></div>
+      <pre id="insights-report" class="insights-box"></pre>
+    </section>
+
+    <!-- 9. Final Human Deploy Checkpoint & Live Inference -->
+    <section id="deploy-section" class="card card-accent hidden">
+      <h2>9. Final Human Checkpoint: Model Deploy &amp; Inference</h2>
+      <p class="hint">Review the leaderboard, test metrics, and SHAP drivers before packaging prep_pipeline + best_model into full_model.joblib.</p>
+      <div class="hitl-controls">
+        <label class="field field-wide">
+          <span>Feedback for Retraining <small>(optional)</small></span>
+          <textarea id="deploy-feedback" rows="2" placeholder="e.g. Run more Optuna trials or try ROC-AUC"></textarea>
+        </label>
+        <div class="hitl-buttons">
+          <button id="deploy-revise-btn" type="button" class="btn btn-secondary">Request Changes (Retrain)</button>
+          <button id="deploy-approve-btn" type="button" class="btn btn-approve">Approve &amp; Package Model</button>
+        </div>
+        <div id="deploy-status" class="banner hidden"></div>
+      </div>
+      <div id="deployed-box" class="deployed-box hidden">
+        <div id="full-model-download" class="download-row"></div>
+        <label class="field field-wide" style="margin-top: 12px;">
+          <span>Live Raw-Row Prediction Tester (JSON)</span>
+          <textarea id="predict-input" rows="3" placeholder='{"age": 42, "income": 35000, "city": "Dehli"}'></textarea>
+        </label>
+        <div class="hitl-buttons" style="margin-top: 8px;">
+          <button id="predict-btn" type="button" class="btn btn-primary">Run Prediction</button>
+        </div>
+        <div id="predict-output" class="banner banner-success hidden"></div>
       </div>
     </section>
   </main>
