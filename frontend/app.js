@@ -378,7 +378,20 @@ el("upload-form").addEventListener("submit", async (e) => {
 
   try {
     const res = await fetch(`${API_BASE}/api/runs`, { method: "POST", body: fd });
-    const run = await res.json();
+    let run = null;
+    if (typeof res.text === "function") {
+      const text = await res.text();
+      try {
+        run = text ? JSON.parse(text) : null;
+      } catch (_) {
+        throw new Error(`HTTP ${res.status}: ${text.slice(0, 140) || "non-JSON response"}`);
+      }
+    } else {
+      run = await res.json();
+    }
+    if (!res.ok || !run) {
+      throw new Error((run && run.detail) || `HTTP ${res.status}`);
+    }
     await applyRunView(run, true);
     refreshHistory();
     if (run.run_id) subscribeEvents(run.run_id);

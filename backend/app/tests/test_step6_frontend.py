@@ -44,3 +44,18 @@ console.log(vm.runInContext('API_BASE', ctx));
     proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "https://demo.onrender.com"
+
+
+def test_cors_allows_vercel_production_and_preview_origins():
+    client = TestClient(app)
+    for origin in [
+        "https://ml-experiment-orchestrator-frontend.vercel.app",
+        "https://ml-experiment-orchestrator-frontend-bg5mejf0f.vercel.app",
+        "http://127.0.0.1:8000",
+    ]:
+        res = client.options(
+            "/api/runs",
+            headers={"Origin": origin, "Access-Control-Request-Method": "POST"},
+        )
+        assert res.status_code == 200
+        assert res.headers.get("access-control-allow-origin") == origin

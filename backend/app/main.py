@@ -19,9 +19,14 @@ from app.state import RunState
 app = FastAPI(title="ML Experiment Orchestrator - LangGraph + Postgres")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://ml-experiment-orchestrator-frontend-bg5mejf0f.vercel.app/"],
-    allow_methods=["http://127.0.0.1:8000"],
-    allow_headers=["http://localhost:8000"],
+    allow_origins=[
+        "https://ml-experiment-orchestrator-frontend.vercel.app",
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+    ],
+    allow_origin_regex=r"^https://ml-experiment-orchestrator-frontend-[a-z0-9-]+\.vercel\.app$",
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 RUNS: dict[str, RunState] = {}
