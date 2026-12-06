@@ -13,6 +13,11 @@ def run_dir(state: RunState) -> Path:
     return d
 
 
+def resolve_artifact_path(run_id: str, value: str | Path) -> Path:
+    """Resolve portable relative keys or stored filenames inside RUNS_DIR / run_id."""
+    return (RUNS_DIR / run_id) / Path(str(value)).name
+
+
 def part1_until_checkpoint(state: RunState) -> None:
     """validate -> profile -> build a plan -> STOP and wait for the human."""
     df = state.df

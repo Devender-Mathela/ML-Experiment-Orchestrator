@@ -19,6 +19,7 @@
   </header>
 
   <main class="container">
+    <div id="server-status-banner" class="banner hidden"></div>
     <!-- 1. Upload & Goal -->
     <section class="card">
       <div class="section-head">
@@ -153,9 +154,10 @@
     <!-- 7. Phase 2 Leaderboard -->
     <section id="leaderboard-section" class="card hidden">
       <div class="section-head">
-        <h2>7. Model Leaderboard &amp; Test Evaluation</h2>
+        <h2>7. Model Leaderboard &amp; Validation vs Holdout Evaluation</h2>
         <span id="mlflow-pill" class="pill"></span>
       </div>
+      <p id="eval-scope-note" class="hint"></p>
       <div id="test-metrics-grid" class="stats-grid"></div>
       <div id="leaderboard-table"></div>
     </section>
@@ -170,31 +172,31 @@
       <pre id="insights-report" class="insights-box"></pre>
     </section>
 
-    <!-- 9. Final Human Deploy Checkpoint & Live Inference -->
+    <!-- 9. Final Human Lock & Local Model Packaging -->
     <section id="deploy-section" class="card card-accent hidden">
-      <h2>9. Final Human Checkpoint: Model Deploy &amp; Inference</h2>
-      <p class="hint">Review the leaderboard, test metrics, and SHAP drivers before packaging prep_pipeline + best_model into full_model.joblib.</p>
+      <h2>9. Final Human Lock: Holdout Test &amp; Local Model Packaging</h2>
+      <p class="hint">Review validation scores, select or retrain any candidate, then lock the winner to evaluate the untouched holdout test set once and package prep_pipeline + model into full_model.joblib for local inference.</p>
       <div class="hitl-controls">
         <label class="field field-wide">
-          <span>Feedback for Retraining <small>(optional)</small></span>
-          <textarea id="deploy-feedback" rows="2" placeholder="e.g. Run more Optuna trials or try ROC-AUC"></textarea>
+          <span>Feedback for Retraining or Switching Model <small>(optional)</small></span>
+          <textarea id="deploy-feedback" rows="2" placeholder="e.g. Run 24 trials optimizing F1, or switch to RandomForestClassifier"></textarea>
         </label>
         <div class="hitl-buttons">
           <button id="deploy-revise-btn" type="button" class="btn btn-secondary">Request Changes (Retrain)</button>
-          <button id="deploy-approve-btn" type="button" class="btn btn-approve">Approve &amp; Package Model</button>
+          <button id="deploy-approve-btn" type="button" class="btn btn-approve">Lock Winner, Eval Holdout &amp; Package</button>
         </div>
         <div id="deploy-status" class="banner hidden"></div>
       </div>
       <div id="deployed-box" class="deployed-box hidden">
         <div id="full-model-download" class="download-row"></div>
         <label class="field field-wide" style="margin-top: 12px;">
-          <span>Live Raw-Row Prediction Tester (JSON)</span>
+          <span>Live Raw-Row Local Inference Tester (JSON)</span>
           <textarea id="predict-input" rows="3" placeholder='{"age": 42, "income": 35000, "city": "Dehli"}'></textarea>
         </label>
         <div class="hitl-buttons" style="margin-top: 8px;">
           <button id="predict-btn" type="button" class="btn btn-primary">Run Prediction</button>
         </div>
-        <div id="predict-output" class="banner banner-success hidden"></div>
+        <div id="predict-output" class="banner hidden"></div>
       </div>
     </section>
   </main>

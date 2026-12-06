@@ -33,7 +33,7 @@ def test_validate_training_ready_checks_post_validation_and_artifacts(tmp_path):
     with pytest.raises(ValueError, match="missing Phase 1B artifact"):
         validation.validate_training_ready(state)
 
-    for key in ("X_train_ready", "X_test_ready", "prep_pipeline", "y_train", "y_test"):
+    for key in ("train_raw", "test_raw", "X_train_ready", "X_test_ready", "prep_pipeline", "y_train", "y_test"):
         p = tmp_path / f"{key}.dat"
         p.write_text("ok", encoding="utf-8")
         state.artifacts[key] = str(p)

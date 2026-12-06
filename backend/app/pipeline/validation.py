@@ -125,9 +125,7 @@ def validate_training_ready(state) -> str:
     if state.problem_type not in {"classification", "regression", "clustering"}:
         raise ValueError(f"unsupported problem_type '{state.problem_type}'")
 
-    required = ["X_train_ready", "X_test_ready", "prep_pipeline"]
-    if state.problem_type != "clustering":
-        required.extend(["y_train", "y_test"])
+    required = ["train_raw", "test_raw", "X_train_ready", "X_test_ready", "prep_pipeline"]
     for key in required:
         path = state.artifacts.get(key)
         if not path or not Path(path).exists():

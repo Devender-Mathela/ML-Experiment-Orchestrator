@@ -1,7 +1,9 @@
 """Model Benchmark Agent: runs a fast baseline, then compares candidate families via CV on train only."""
-from typing import Any, Optional
+import re
+from typing import Any, Literal, Optional
 import numpy as np
 import pandas as pd
+from langchain_core.tools import tool
 from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.ensemble import (
     HistGradientBoostingClassifier,
@@ -12,8 +14,11 @@ from sklearn.ensemble import (
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import silhouette_score
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder
 from xgboost import XGBClassifier, XGBRegressor
+
+from app.agents import balancing_agent, feature_agent, llm_tools
 
 
 def choose_target_metric(problem_type: str, goal: str = "", override: Optional[str] = None) -> tuple[str, bool]:
@@ -119,6 +124,66 @@ def encode_target_if_needed(y: Optional[pd.Series]) -> tuple[Optional[np.ndarray
     return le.fit_transform(y), le
 
 
+def build_fold_pipeline(
+    model_name: str,
+    problem_type: str,
+    balance_strategy: str = "none",
+    params: Optional[dict[str, Any]] = None,
+    seed: int = 42,
+    cleaning_plan: Optional[dict[str, Any]] = None,
+):
+    """Wrap preprocessing (when cleaning_plan is given), fold-local SMOTE, and estimator in one Pipeline."""
+    est = make_estimator(model_name, problem_type, balance_strategy=balance_strategy, params=params, seed=seed)
+    use_smote = bool(problem_type == "classification" and balance_strategy == "smote")
+
+    if cleaning_plan is None:
+        if use_smote:
+            from imblearn.pipeline import Pipeline as ImbPipeline
+            return ImbPipeline([("smote", balancing_agent.SafeSMOTE(random_state=seed)), ("model", est)])
+        return est
+
+    prep = feature_agent.PlanPreprocessor(cleaning_plan)
+    if use_smote:
+        from imblearn.pipeline import Pipeline as ImbPipeline
+        return ImbPipeline([("prep", prep), ("smote", balancing_agent.SafeSMOTE(random_state=seed)), ("model", est)])
+    return Pipeline([("prep", prep), ("model", est)])
+
+
+def _cv_clustering_silhouette(
+    est_name: str,
+    X_train: pd.DataFrame,
+    cleaning_plan: Optional[dict[str, Any]],
+    cv_seed: int,
+) -> tuple[float, bool]:
+    """Compute comparable out-of-sample CV silhouette for predictable clustering models; mark others benchmark-only."""
+    est = make_estimator(est_name, "clustering", seed=cv_seed)
+    n_clusters = getattr(est, "n_clusters", 2)
+    if n_clusters >= max(2, len(X_train) // 2):
+        return -1.0, True
+
+    if not hasattr(est, "predict"):
+        # AgglomerativeClustering cannot score unseen validation rows -> benchmark-only
+        X_t = feature_agent.PlanPreprocessor(cleaning_plan).fit_transform(X_train) if cleaning_plan is not None else X_train
+        labels = est.fit_predict(X_t)
+        score = float(silhouette_score(X_t, labels)) if len(set(labels)) >= 2 else -1.0
+        return score, True
+
+    n_splits = min(5, max(2, len(X_train) // 10))
+    kf = KFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
+    scores: list[float] = []
+    for tr_idx, va_idx in kf.split(X_train):
+        X_tr_f, X_va_f = X_train.iloc[tr_idx], X_train.iloc[va_idx]
+        pipe = build_fold_pipeline(est_name, "clustering", seed=cv_seed, cleaning_plan=cleaning_plan)
+        pipe.fit(X_tr_f)
+        X_va_t = pipe.named_steps["prep"].transform(X_va_f) if hasattr(pipe, "named_steps") else X_va_f
+        labels = pipe.predict(X_va_f)
+        if len(set(labels)) >= 2 and len(X_va_t) > len(set(labels)):
+            scores.append(float(silhouette_score(X_va_t, labels)))
+    if not scores:
+        return -1.0, True
+    return float(np.mean(scores)), False
+
+
 def benchmark_models(
     X_train: pd.DataFrame,
     y_train: Optional[pd.Series],
@@ -127,27 +192,32 @@ def benchmark_models(
     balance_strategy: str = "none",
     cv_folds: int = 5,
     seed: int = 42,
+    selected_models: Optional[list[str]] = None,
+    cleaning_plan: Optional[dict[str, Any]] = None,
+    cv_seed: int = 42,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Run baseline + candidate models strictly on X_train. Returns (sorted_leaderboard, higher_is_better)."""
+    """Run baseline + candidate models strictly on X_train with fold-local preprocessing. Never touches X_test."""
     _, higher_is_better = choose_target_metric(problem_type, override=target_metric)
     entries: list[dict[str, Any]] = []
+    allowed = [m for m in candidate_names(problem_type) if m in selected_models] if selected_models else candidate_names(problem_type)
+    if not allowed:
+        allowed = candidate_names(problem_type)
 
     if problem_type == "clustering":
-        for idx, name in enumerate(candidate_names("clustering")):
+        for idx, name in enumerate(allowed):
             est = make_estimator(name, "clustering", seed=seed)
             n_clusters = getattr(est, "n_clusters", 2)
-            if n_clusters >= len(X_train):
+            score, bench_only = _cv_clustering_silhouette(name, X_train, cleaning_plan, cv_seed)
+            if score < -0.99:
                 continue
-            labels = est.fit_predict(X_train)
-            if len(set(labels)) < 2:
-                continue
-            score = float(silhouette_score(X_train, labels))
             entries.append({
+                "entry_id": f"{name}::{'baseline' if idx == 0 else 'benchmark'}::{idx}",
                 "model_name": name,
                 "stage": "baseline" if idx == 0 else "benchmark",
                 "cv_score": round(score, 4),
                 "metric": "silhouette",
                 "higher_is_better": True,
+                "benchmark_only": bench_only,
                 "params": {"n_clusters": n_clusters},
             })
         entries.sort(key=lambda r: r["cv_score"], reverse=True)
@@ -159,29 +229,222 @@ def benchmark_models(
     if problem_type == "classification":
         y_arr, _ = encode_target_if_needed(y_train)
         n_classes = int(pd.Series(y_arr).nunique())
-        n_splits = min(cv_folds, max(2, int(pd.Series(y_arr).value_counts().min())))
-        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        min_class = int(pd.Series(y_arr).value_counts().min())
+        if min_class < 2:
+            raise ValueError(f"Smallest training class has only {min_class} sample(s); need >= 2 for StratifiedKFold CV.")
+        n_splits = min(cv_folds, max(2, min_class))
+        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
     else:
         y_arr = y_train.to_numpy()
         n_classes = 0
         n_splits = min(cv_folds, max(2, len(X_train) // 5))
-        cv = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        cv = KFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
 
     scorer, negate = _sklearn_scorer(target_metric, n_classes)
-    for idx, name in enumerate(candidate_names(problem_type)):
-        est = make_estimator(name, problem_type, balance_strategy=balance_strategy, seed=seed)
-        scores = cross_val_score(est, X_train, y_arr, cv=cv, scoring=scorer)
+    for idx, name in enumerate(allowed):
+        pipe = build_fold_pipeline(
+            name, problem_type, balance_strategy=balance_strategy, seed=seed, cleaning_plan=cleaning_plan
+        )
+        scores = cross_val_score(pipe, X_train, y_arr, cv=cv, scoring=scorer)
         mean_score = float(scores.mean())
         if negate:
             mean_score = -mean_score
         entries.append({
+            "entry_id": f"{name}::{'baseline' if idx == 0 else 'benchmark'}::{idx}",
             "model_name": name,
             "stage": "baseline" if idx == 0 else "benchmark",
             "cv_score": round(mean_score, 4),
             "metric": target_metric,
             "higher_is_better": higher_is_better,
+            "benchmark_only": False,
             "params": {},
         })
 
     entries.sort(key=lambda r: r["cv_score"], reverse=higher_is_better)
     return entries, higher_is_better
+
+
+def _fallback_phase2_feedback(
+    problem_type: str,
+    feedback: str,
+    leaderboard: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Deterministic fallback parser when Gemini is offline or returns no tool calls."""
+    t = feedback.lower()
+    out: dict[str, Any] = {"action": "revise", "reasoning": ""}
+    if not t.strip():
+        return out
+
+    # Explicit request to switch directly to an existing leaderboard model without full retrain
+    board_names = {r["model_name"] for r in leaderboard}
+    mentioned_board = [m for m in board_names if m.lower() in t]
+    wants_pick = any(k in t for k in ("pick ", "select ", "choose ", "switch to ", "use leaderboard"))
+    wants_retrain = any(k in t for k in ("retrain", "trial", "tune", "smote", "class_weight", "roc", "auc", "f1", "accuracy", "rmse", "mae", "r2"))
+    if mentioned_board and wants_pick and not wants_retrain:
+        return {"action": "select_model", "picked_model_name": mentioned_board[0], "reasoning": f"Selected {mentioned_board[0]} from leaderboard."}
+
+    if problem_type == "classification":
+        if re.search(r"\broc[-_ ]?auc\b|\bauc\b", t):
+            out["target_metric"] = "roc_auc"
+        elif re.search(r"\baccuracy\b", t):
+            out["target_metric"] = "accuracy"
+        elif re.search(r"\bf1\b", t):
+            out["target_metric"] = "f1"
+    elif problem_type == "regression":
+        if re.search(r"\br2\b", t):
+            out["target_metric"] = "r2"
+        elif re.search(r"\bmae\b", t):
+            out["target_metric"] = "mae"
+        elif re.search(r"\brmse\b", t):
+            out["target_metric"] = "rmse"
+
+    m_trials = re.search(r"\b(\d{1,3})\s*trials?\b", t)
+    if m_trials:
+        out["n_trials"] = max(2, min(100, int(m_trials.group(1))))
+
+    if problem_type == "classification":
+        if any(p in t for p in ("no smote", "without smote", "skip smote", "disable smote", "no balanc")):
+            out["balance_strategy"] = "none"
+        elif "class_weight" in t or "class weight" in t:
+            out["balance_strategy"] = "class_weight"
+        elif "smote" in t:
+            out["balance_strategy"] = "smote"
+
+    cand = [m for m in candidate_names(problem_type) if m.lower() in t]
+    if cand:
+        out["selected_models"] = cand
+    return out
+
+
+def interpret_phase2_feedback(
+    problem_type: str,
+    feedback: str,
+    current_metric: Optional[str],
+    current_threshold: Optional[float],
+    current_n_trials: int,
+    current_balance: str,
+    leaderboard: list[dict[str, Any]],
+    selected_models: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Send HITL #2 feedback directly to Gemini with bound Phase 2 tools (offline fallback if no API key)."""
+    fb = (feedback or "").strip()
+    if not fb:
+        return {"action": "revise", "reasoning": ""}
+
+    llm = llm_tools.get_llm()
+    if llm is None or not hasattr(llm, "bind_tools"):
+        return _fallback_phase2_feedback(problem_type, fb, leaderboard)
+
+    candidates = candidate_names(problem_type)
+    board_names = [r["model_name"] for r in leaderboard]
+    state_box: dict[str, Any] = {"action": None, "retrain_touched": False}
+    reasons: list[str] = []
+
+    @tool
+    def set_target_metric(metric: str, target_threshold: Optional[float] = None, reason: str = "") -> str:
+        """Update the Phase 2 target evaluation metric and optional retry threshold."""
+        state_box["target_metric"] = metric.strip().lower()
+        if target_threshold is not None:
+            state_box["target_threshold"] = float(target_threshold)
+        state_box["retrain_touched"] = True
+        if reason:
+            reasons.append(reason)
+        return f"target_metric={state_box['target_metric']}"
+
+    @tool
+    def set_tuning_budget(n_trials: int, top_k: Optional[int] = None, reason: str = "") -> str:
+        """Update Optuna trial budget and how many top candidate models to tune."""
+        state_box["n_trials"] = max(2, min(100, int(n_trials)))
+        if top_k is not None:
+            state_box["top_k"] = max(1, min(6, int(top_k)))
+        state_box["retrain_touched"] = True
+        if reason:
+            reasons.append(reason)
+        return f"n_trials={state_box['n_trials']}"
+
+    @tool
+    def select_candidate_models(models: list[str], reason: str = "") -> str:
+        """Restrict Phase 2 benchmarking and tuning to specific candidate model names."""
+        valid = [m for m in models if m in candidates]
+        if valid:
+            state_box["selected_models"] = valid
+            state_box["retrain_touched"] = True
+        if reason:
+            reasons.append(reason)
+        return f"selected_models={valid}"
+
+    @tool
+    def set_balance_strategy(strategy: Literal["smote", "class_weight", "none"], reason: str = "") -> str:
+        """Update class balancing strategy for Phase 2 retraining ('smote', 'class_weight', or 'none')."""
+        state_box["balance_strategy"] = strategy if problem_type == "classification" else "none"
+        state_box["retrain_touched"] = True
+        if reason:
+            reasons.append(reason)
+        return f"balance_strategy={state_box['balance_strategy']}"
+
+    @tool
+    def pick_leaderboard_model(model_name: str, stage: Optional[str] = None, reason: str = "") -> str:
+        """Switch the winning model directly to a model already on the leaderboard without full retraining."""
+        if model_name in board_names:
+            state_box["picked_model_name"] = model_name
+            if stage:
+                state_box["picked_model_stage"] = stage
+            state_box["action"] = "select_model"
+        if reason:
+            reasons.append(reason)
+        return f"picked={model_name}"
+
+    @tool
+    def retrain_with_current_settings(reason: str = "") -> str:
+        """Trigger Phase 2 retraining keeping current metric, models, and tuning settings."""
+        state_box["retrain_touched"] = True
+        if reason:
+            reasons.append(reason)
+        return "retrain"
+
+    tools = [
+        set_target_metric,
+        set_tuning_budget,
+        select_candidate_models,
+        set_balance_strategy,
+        pick_leaderboard_model,
+        retrain_with_current_settings,
+    ]
+    tool_map = {t.name: t for t in tools}
+    board_summary = [
+        {"model": r.get("model_name"), "stage": r.get("stage"), "cv_score": r.get("cv_score")}
+        for r in leaderboard[:8]
+    ]
+    prompt = (
+        "You are the Model Orchestrator reviewing human feedback at the Phase 2 Deploy Checkpoint.\n"
+        f"Problem type: {problem_type}\n"
+        f"Current settings: target_metric={current_metric}, target_threshold={current_threshold}, "
+        f"n_trials={current_n_trials}, balance_strategy={current_balance}, selected_models={selected_models or candidates}\n"
+        f"Available candidate models: {candidates}\n"
+        f"Current leaderboard: {board_summary}\n"
+        f"Human feedback: {fb!r}\n\n"
+        "Decide what the user wants and call the matching tool(s). If they only want to switch to a model "
+        "already on the leaderboard without retraining, call pick_leaderboard_model. Otherwise call the "
+        "relevant retraining tools (leave unmentioned settings unchanged)."
+    )
+    try:
+        msg = llm.bind_tools(tools).invoke(prompt)
+        calls = getattr(msg, "tool_calls", None) or []
+        for call in calls:
+            fn = tool_map.get(call.get("name"))
+            if fn is not None:
+                fn.invoke(call.get("args") or {})
+        if not calls:
+            return _fallback_phase2_feedback(problem_type, fb, leaderboard)
+        if state_box.get("retrain_touched") or state_box.get("action") != "select_model":
+            state_box["action"] = "revise"
+        raw_content = getattr(msg, "content", "")
+        text_reason = (
+            " ".join(b.get("text", "") for b in raw_content if isinstance(b, dict)).strip()
+            if isinstance(raw_content, list)
+            else str(raw_content or "").strip()
+        )
+        state_box["reasoning"] = " ".join(reasons).strip() or text_reason
+        return state_box
+    except Exception:
+        return _fallback_phase2_feedback(problem_type, fb, leaderboard)

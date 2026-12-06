@@ -47,15 +47,19 @@ def test_single_langgraph_runs_end_to_end_with_interrupts_and_retries(tmp_path):
     assert s3["status"] == "done"
     assert s3["post_validation"]["passed"] is True
 
-    # 4. Resume handoff -> runs Phase 2 (including retry loop when threshold unreachable) -> pauses at deploy_checkpoint
+    # 4. Resume handoff -> runs Phase 2A (validation OOF retry loop ONLY, never X_test) -> pauses at deploy_checkpoint
     s4 = graph.invoke(Command(resume={"target_metric": "f1", "target_threshold": 0.999, "n_trials": 4}), config=cfg)
     assert s4["status"] == "waiting_deploy_approval"
     assert s4["retry_count"] == 3
+    assert s4.get("test_metrics") == {}
+    assert "f1" in s4.get("val_metrics", {})
     assert "shap_importance" in s4["eval_charts"]
     assert s4["mlflow_run_id"]
 
-    # 5. Resume deploy approval -> packages full_model.joblib and finishes at END
+    # 5. Resume deploy approval -> evaluates untouched holdout X_test ONCE, packages full_model.joblib, ends
     s5 = graph.invoke(Command(resume={"action": "approve"}), config=cfg)
-    assert s5["status"] == "deployed"
-    assert s5["deploy_approved"] is True
+    assert s5["status"] == "packaged"
+    assert s5["packaged"] is True
+    assert s5["holdout_evaluated"] is True
+    assert "f1" in s5["test_metrics"]
     assert Path(s5["artifacts"]["full_model"]).exists()

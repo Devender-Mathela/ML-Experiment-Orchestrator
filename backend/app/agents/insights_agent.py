@@ -96,14 +96,15 @@ def generate_insights_report(
     problem_type: str,
     target_metric: str,
     best_model_name: str,
-    test_metrics: dict[str, Any],
+    val_metrics: dict[str, Any],
     leaderboard: list[dict[str, Any]],
     shap_summary: dict[str, Any],
     goal: str = "",
     retry_count: int = 0,
+    evaluation_mode: str = "standard",
 ) -> str:
-    """Turn metrics, leaderboard comparison, and SHAP drivers into plain business language."""
-    primary_val = test_metrics.get(target_metric)
+    """Turn OOF validation metrics, leaderboard comparison, and SHAP drivers into plain business language."""
+    primary_val = val_metrics.get(target_metric)
     baseline_rows = [r for r in leaderboard if r.get("stage") == "baseline"]
     baseline_note = ""
     if baseline_rows:
@@ -112,13 +113,14 @@ def generate_insights_report(
 
     drivers = shap_summary.get("top_drivers", [])[:3]
     driver_text = ", ".join(f"{d['feature']} ({d['share_pct']}%)" for d in drivers) or "N/A"
+    mode_note = " [EXPLORATORY: rerun after holdout already revealed]" if evaluation_mode == "exploratory" else ""
 
     lines = [
-        f"Goal: {goal or problem_type}",
-        f"Winning Model: {best_model_name} achieved test {target_metric}={primary_val}{baseline_note}.",
+        f"Goal: {goal or problem_type}{mode_note}",
+        f"Selected Candidate: {best_model_name} achieved Validation OOF {target_metric}={primary_val}{baseline_note} (untouched holdout X_test runs once after human approval).",
         f"Tuning & Retries: Evaluated {len(leaderboard)} leaderboard entries across {retry_count} retry round(s).",
         f"Top Key Drivers ({shap_summary.get('method', 'shap')}): {driver_text}.",
-        "Next Step: Review leaderboard, evaluation charts, and drivers, then approve to package full_model.joblib.",
+        "Next Step: Review validation leaderboard, OOF evaluation charts, and drivers, then approve to run final holdout test once & package full_model.joblib.",
     ]
     base_report = "\n".join(lines)
 
@@ -128,8 +130,8 @@ def generate_insights_report(
     try:
         prompt = (
             "Write a concise, plain-English 4-bullet executive summary for a non-technical stakeholder "
-            f"using ONLY these verified numbers and drivers (always mention the exact model name '{best_model_name}' and do not invent any numbers):\n"
-            f"{base_report}\nAll test metrics: {test_metrics}"
+            f"using ONLY these verified validation numbers and drivers (always mention the exact model name '{best_model_name}', label scores as Validation OOF, and do not invent any numbers):\n"
+            f"{base_report}\nAll validation metrics: {val_metrics}"
         )
         msg = llm.invoke(prompt)
         text = getattr(msg, "text", None)
@@ -151,14 +153,16 @@ def log_to_mlflow(
     target_metric: str,
     best_model_name: str,
     best_params: dict[str, Any],
-    test_metrics: dict[str, Any],
-    leaderboard: list[dict[str, Any]],
-    shap_summary: dict[str, Any],
-    insights_report: str,
-    retry_count: int,
+    val_metrics: Optional[dict[str, Any]] = None,
+    leaderboard: list[dict[str, Any]] | None = None,
+    shap_summary: dict[str, Any] | None = None,
+    insights_report: str = "",
+    retry_count: int = 0,
     model_artifact_path: Optional[Path] = None,
+    test_metrics: Optional[dict[str, Any]] = None,
+    evaluation_mode: str = "standard",
 ) -> str:
-    """Log Phase 2 params, metrics, leaderboard, SHAP summary, and model to MLflow (Postgres or SQLite)."""
+    """Log Phase 2 params, separate val vs holdout test metrics, leaderboard, SHAP summary, and model to MLflow."""
     mlruns_dir.mkdir(parents=True, exist_ok=True)
     pg_url = config.sqlalchemy_database_url()
     db_uri = pg_url if pg_url else f"sqlite:///{(mlruns_dir / 'mlflow.db').resolve().as_posix()}"
@@ -175,14 +179,18 @@ def log_to_mlflow(
             "target_metric": target_metric,
             "best_model_name": best_model_name,
             "retry_count": retry_count,
+            "evaluation_mode": evaluation_mode,
             **{f"best_{k}": v for k, v in best_params.items()},
         })
-        numeric_metrics = {
-            k: float(v) for k, v in test_metrics.items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-        }
-        if numeric_metrics:
-            mlflow.log_metrics(numeric_metrics)
+        ml_metrics: dict[str, float] = {}
+        for k, v in (val_metrics or {}).items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                ml_metrics[f"val_{k}"] = float(v)
+        for k, v in (test_metrics or {}).items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                ml_metrics[f"test_{k}"] = float(v)
+        if ml_metrics:
+            mlflow.log_metrics(ml_metrics)
         mlflow.log_dict({"leaderboard": leaderboard}, "leaderboard.json")
         mlflow.log_dict(shap_summary, "shap_summary.json")
         mlflow.log_text(insights_report, "insights_report.txt")

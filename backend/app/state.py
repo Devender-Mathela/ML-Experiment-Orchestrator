@@ -11,7 +11,7 @@ class RunState:
     target: Optional[str] = None
     goal: str = ""
     problem_type: Optional[str] = None          # classification | regression | clustering
-    status: str = "created"                     # created -> running_phase1a -> waiting_approval -> approved / rejected
+    status: str = "created"                     # created -> waiting_approval -> done -> waiting_deploy_approval -> packaged
     df: Optional[pd.DataFrame] = None           # raw uploaded dataset
 
     # Phase 1A outputs (before human approval)
@@ -27,26 +27,34 @@ class RunState:
     split_info: dict[str, Any] = field(default_factory=dict)
     post_validation: dict[str, Any] = field(default_factory=dict)
 
-    # Phase 2 outputs (model training, tuning, evaluation & insights)
+    # Phase 2A outputs (validation / OOF selection ONLY — X_test untouched)
     model_plan: dict[str, Any] = field(default_factory=dict)
     target_metric: Optional[str] = None
     target_threshold: Optional[float] = None
     leaderboard: list[dict[str, Any]] = field(default_factory=list)
     best_model_name: Optional[str] = None
     best_params: dict[str, Any] = field(default_factory=dict)
-    test_metrics: dict[str, Any] = field(default_factory=dict)
+    val_metrics: dict[str, Any] = field(default_factory=dict)
     retry_count: int = 0
     shap_summary: dict[str, Any] = field(default_factory=dict)
     insights_report: str = ""
+    val_charts: dict[str, Any] = field(default_factory=dict)
     eval_charts: dict[str, Any] = field(default_factory=dict)
     mlflow_run_id: Optional[str] = None
+
+    # Phase 2B outputs (final holdout evaluation ONCE after human lock + packaging)
+    test_metrics: dict[str, Any] = field(default_factory=dict)
+    holdout_evaluated: bool = False
+    evaluation_mode: str = "standard"           # standard | exploratory (if rerun after holdout revealed)
     deploy_approved: bool = False
+    packaged: bool = False
 
     # LLM & Tavily research metadata
     reasoning: str = ""
     web_research: list[dict[str, Any]] = field(default_factory=list)
 
-    # Tracking, logs, and artifacts
+    # Tracking, logs, jobs, and artifacts
+    active_job_id: Optional[str] = None
     events: list[dict[str, Any]] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
     log: list[str] = field(default_factory=list)
@@ -88,14 +96,21 @@ class RunState:
             "leaderboard": self.leaderboard,
             "best_model_name": self.best_model_name,
             "best_params": self.best_params,
+            "val_metrics": self.val_metrics,
             "test_metrics": self.test_metrics,
+            "holdout_evaluated": self.holdout_evaluated,
+            "evaluation_mode": self.evaluation_mode,
             "retry_count": self.retry_count,
             "shap_summary": self.shap_summary,
             "insights_report": self.insights_report,
+            "val_charts": self.val_charts,
+            "eval_charts": self.eval_charts,
             "mlflow_run_id": self.mlflow_run_id,
             "deploy_approved": self.deploy_approved,
+            "packaged": self.packaged,
             "reasoning": self.reasoning,
             "web_research": self.web_research,
+            "active_job_id": self.active_job_id,
             "events": self.events,
             "metrics": self.metrics,
             "log": self.log,

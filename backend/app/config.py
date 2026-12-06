@@ -20,12 +20,18 @@ def tavily_api_key() -> str:
 
 
 def database_url() -> str:
-    return os.getenv("DATABASE_URL", "").strip()
+    """Return raw DATABASE_URL, normalizing legacy postgres:// scheme to postgresql://."""
+    raw = os.getenv("DATABASE_URL", "").strip()
+    if raw.startswith("postgres://"):
+        return "postgresql://" + raw[len("postgres://"):]
+    return raw
 
 
 def sqlalchemy_database_url(url: str | None = None) -> str:
-    """Normalize postgresql:// URLs to postgresql+psycopg:// for SQLAlchemy + psycopg3."""
+    """Normalize postgres(ql):// URLs to postgresql+psycopg:// for SQLAlchemy + psycopg3."""
     raw = (url if url is not None else database_url()).strip()
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://"):]
     if raw.startswith("postgresql://"):
         return "postgresql+psycopg://" + raw[len("postgresql://"):]
     return raw

@@ -2,6 +2,7 @@
 from pathlib import Path
 from typing import Any, Optional
 
+import numpy as np
 import pandas as pd
 from langgraph.types import Command
 
@@ -15,9 +16,10 @@ _SYNC_FIELDS = (
     "cleaning_plan", "canonical_lists", "revision_notes", "reasoning", "web_research",
     "clean_diff", "split_info", "post_validation", "artifacts", "metrics",
     "model_plan", "target_metric", "target_threshold", "leaderboard",
-    "best_model_name", "best_params", "test_metrics", "retry_count",
+    "best_model_name", "best_params", "val_metrics", "val_charts",
+    "test_metrics", "holdout_evaluated", "evaluation_mode", "retry_count",
     "shap_summary", "insights_report", "eval_charts", "mlflow_run_id",
-    "deploy_approved", "events",
+    "deploy_approved", "packaged", "events",
 )
 
 
@@ -35,9 +37,9 @@ def _sync_legacy_plan(state: RunState) -> None:
         "steps_after_approval": [
             "strip + lowercase text",
             "rapidfuzz canonical map",
-            "drop duplicates",
-            "train/test split",
-            "pipeline: winsorizer, iterative imputer, encoder, balancing",
+            "optional drop duplicates",
+            "split raw train/test safely",
+            "fold-local pipeline: winsorizer, iterative imputer, encoder, balancing",
             "pandera validation (after)",
         ],
     }
@@ -142,18 +144,85 @@ def run_phase2(
     target_metric: Optional[str] = None,
     target_threshold: Optional[float] = None,
     n_trials: int = 12,
+    selected_models: Optional[list[str]] = None,
 ) -> RunState:
-    """Resume training_handoff_gate in LangGraph to run Phase 2 through deploy_checkpoint."""
+    """Resume training_handoff_gate in LangGraph to run Phase 2A (validation) through deploy_checkpoint."""
     from app.pipeline import validation
     validation.validate_training_ready(state)
 
     with db.open_checkpointer() as cp:
         compiled = lg.build_orchestrator_graph(cp)
         res = compiled.invoke(
-            Command(resume={"target_metric": target_metric, "target_threshold": target_threshold, "n_trials": n_trials}),
+            Command(resume={
+                "target_metric": target_metric,
+                "target_threshold": target_threshold,
+                "n_trials": n_trials,
+                "selected_models": selected_models,
+            }),
             config=_thread_cfg(state),
         )
     return _apply_graph_output(state, res)
+
+
+def _reenter_from_packaged(compiled, state: RunState, resume_payload: dict[str, Any]) -> dict[str, Any]:
+    """Re-enter the finished graph at deploy_checkpoint as an exploratory rerun after holdout lock."""
+    from app.agents import model_agent
+
+    cfg = _thread_cfg(state)
+    snap = compiled.get_state(cfg)
+    cur_vals = dict(snap.values or {}) if snap else {}
+    fb = str(resume_payload.get("feedback", "")).strip()
+    notes = list(cur_vals.get("revision_notes", state.revision_notes))
+    if fb:
+        notes.append(fb)
+
+    parsed = model_agent.interpret_phase2_feedback(
+        problem_type=state.problem_type or "classification",
+        feedback=fb,
+        current_metric=state.target_metric,
+        current_threshold=state.target_threshold,
+        current_n_trials=int(cur_vals.get("n_trials") or 12),
+        current_balance=cur_vals.get("cur_balance", "none"),
+        leaderboard=state.leaderboard,
+        selected_models=cur_vals.get("selected_models") or None,
+    )
+    if resume_payload.get("picked_model_name"):
+        updates = {
+            "deploy_action": "select_model",
+            "revision_notes": notes,
+            "picked_model_name": resume_payload["picked_model_name"],
+            "picked_model_stage": resume_payload.get("picked_model_stage"),
+            "evaluation_mode": "exploratory",
+            "holdout_evaluated": True,
+        }
+    elif parsed.get("action") == "select_model" and parsed.get("picked_model_name"):
+        updates = {
+            "deploy_action": "select_model",
+            "revision_notes": notes,
+            "picked_model_name": parsed["picked_model_name"],
+            "picked_model_stage": parsed.get("picked_model_stage"),
+            "evaluation_mode": "exploratory",
+            "holdout_evaluated": True,
+        }
+    else:
+        updates = {
+            "deploy_action": "revise",
+            "revision_notes": notes,
+            "target_metric": resume_payload.get("target_metric") or parsed.get("target_metric") or state.target_metric,
+            "target_threshold": (
+                resume_payload["target_threshold"]
+                if resume_payload.get("target_threshold") is not None
+                else (parsed["target_threshold"] if parsed.get("target_threshold") is not None else state.target_threshold)
+            ),
+            "n_trials": int(parsed.get("n_trials") or resume_payload.get("n_trials") or cur_vals.get("n_trials") or 16),
+            "top_k_override": parsed.get("top_k") or cur_vals.get("top_k_override"),
+            "selected_models": resume_payload.get("selected_models") or parsed.get("selected_models") or cur_vals.get("selected_models") or [],
+            "balance_override": parsed.get("balance_strategy") or cur_vals.get("balance_override"),
+            "evaluation_mode": "exploratory",
+            "holdout_evaluated": True,
+        }
+    compiled.update_state(cfg, updates, as_node="deploy_checkpoint")
+    return compiled.invoke(None, config=cfg)
 
 
 def revise_phase2(
@@ -163,30 +232,58 @@ def revise_phase2(
     target_metric: Optional[str] = None,
     target_threshold: Optional[float] = None,
     n_trials: int = 16,
+    selected_models: Optional[list[str]] = None,
 ) -> RunState:
-    """Resume deploy_checkpoint with action='revise' to retrain Phase 2."""
-    if state.status != "waiting_deploy_approval":
+    """Resume deploy_checkpoint with action='revise' to retrain or switch candidate via LLM tool routing."""
+    if state.status not in {"waiting_deploy_approval", "packaged", "deployed"}:
         raise ValueError(f"cannot revise Phase 2 while status is '{state.status}'")
 
+    payload = {
+        "action": "revise",
+        "feedback": feedback,
+        "target_metric": target_metric,
+        "target_threshold": target_threshold,
+        "n_trials": n_trials,
+        "selected_models": selected_models,
+    }
     with db.open_checkpointer() as cp:
         compiled = lg.build_orchestrator_graph(cp)
-        res = compiled.invoke(
-            Command(resume={
-                "action": "revise",
-                "feedback": feedback,
-                "target_metric": target_metric,
-                "target_threshold": target_threshold,
-                "n_trials": n_trials,
-            }),
-            config=_thread_cfg(state),
-        )
+        if state.status in {"packaged", "deployed"}:
+            res = _reenter_from_packaged(compiled, state, payload)
+        else:
+            res = compiled.invoke(Command(resume=payload), config=_thread_cfg(state))
+    return _apply_graph_output(state, res)
+
+
+def select_model(
+    state: RunState,
+    out_dir: Path,
+    model_name: str,
+    stage: Optional[str] = None,
+) -> RunState:
+    """Manually pick a model from the leaderboard before final holdout evaluation & packaging."""
+    if state.status not in {"waiting_deploy_approval", "packaged", "deployed"}:
+        raise ValueError(f"cannot select leaderboard model while status is '{state.status}'")
+
+    payload = {
+        "action": "revise",
+        "feedback": f"Manual selection: {model_name}",
+        "picked_model_name": model_name,
+        "picked_model_stage": stage,
+    }
+    with db.open_checkpointer() as cp:
+        compiled = lg.build_orchestrator_graph(cp)
+        if state.status in {"packaged", "deployed"}:
+            res = _reenter_from_packaged(compiled, state, payload)
+        else:
+            res = compiled.invoke(Command(resume=payload), config=_thread_cfg(state))
     return _apply_graph_output(state, res)
 
 
 def approve_deploy(state: RunState, out_dir: Path) -> RunState:
-    """Resume deploy_checkpoint with action='approve' to package full_model.joblib."""
+    """Human final lock: evaluates untouched holdout X_test once and packages full_model.joblib."""
     if state.status != "waiting_deploy_approval":
-        raise ValueError(f"run is '{state.status}', not waiting for deploy approval")
+        raise ValueError(f"run is '{state.status}', not waiting for packaging approval")
 
     with db.open_checkpointer() as cp:
         compiled = lg.build_orchestrator_graph(cp)
@@ -194,19 +291,61 @@ def approve_deploy(state: RunState, out_dir: Path) -> RunState:
     return _apply_graph_output(state, res)
 
 
+def _infer_bundle_columns(full_bundle: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Derive numeric vs categorical feature names from fitted bundle metadata or ColumnTransformer."""
+    num_cols = list(full_bundle.get("numeric_cols") or [])
+    cat_cols = list(full_bundle.get("categorical_cols") or [])
+    if num_cols or cat_cols:
+        return num_cols, cat_cols
+
+    prep = full_bundle.get("prep_pipeline")
+    transformer = prep.named_steps["prep"] if hasattr(prep, "named_steps") and "prep" in prep.named_steps else prep
+    if hasattr(transformer, "transformers_"):
+        for name, _tr, cols in transformer.transformers_:
+            if name == "num":
+                num_cols.extend(cols)
+            elif name == "cat":
+                cat_cols.extend(cols)
+    return num_cols, cat_cols
+
+
 def predict_record(full_bundle: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
-    """Run raw-row inference through canonical cleaning + prep_pipeline + winning model."""
-    row = pd.DataFrame([record])
-    for col in full_bundle.get("raw_features", []):
-        if col not in row.columns:
-            row[col] = None
+    """Run raw-row inference safely across missing/null numeric & categorical fields."""
+    if not isinstance(record, dict) or not record:
+        raise ValueError("Prediction payload 'record' must be a non-empty JSON object.")
+
+    raw_features = list(full_bundle.get("raw_features") or list(record.keys()))
+    num_cols, cat_cols = _infer_bundle_columns(full_bundle)
+    row_dict: dict[str, Any] = {}
+    for col in raw_features:
+        val = record.get(col, None)
+        if col in num_cols:
+            if val is None or (isinstance(val, str) and not val.strip()):
+                row_dict[col] = np.nan
+            elif isinstance(val, bool):
+                raise ValueError(f"Field '{col}' must be numeric (or null), got boolean {val!r}.")
+            else:
+                try:
+                    num_v = float(val)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Field '{col}' must be numeric (or null), got {val!r}.") from exc
+                if not np.isfinite(num_v):
+                    raise ValueError(f"Field '{col}' must be a finite number.")
+                row_dict[col] = num_v
+        else:
+            row_dict[col] = val
+
+    row = pd.DataFrame([row_dict])
+    for col in num_cols:
+        row[col] = pd.to_numeric(row[col], errors="coerce").astype(float)
 
     canonical_lists = full_bundle.get("canonical_lists", {})
-    for col in row.select_dtypes(exclude="number").columns:
+    for col in (cat_cols or [c for c in row.columns if c not in num_cols]):
         if col in canonical_lists:
-            row[col] = cleaning.map_to_canonical(row[col], canonical_lists[col]).astype(object)
+            cleaned = cleaning.map_to_canonical(row[col], canonical_lists[col])
         else:
-            row[col] = cleaning.basic_clean(row[col]).astype(object)
+            cleaned = cleaning.basic_clean(row[col])
+        row[col] = cleaned.astype(object).where(cleaned.notna(), np.nan)
 
     prep = full_bundle["prep_pipeline"]
     transformer = prep.named_steps["prep"] if hasattr(prep, "named_steps") and "prep" in prep.named_steps else prep

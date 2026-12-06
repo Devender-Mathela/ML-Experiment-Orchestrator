@@ -5,7 +5,7 @@ import optuna
 import pandas as pd
 from sklearn.metrics import accuracy_score, f1_score, silhouette_score
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_predict, cross_val_score
-from app.agents import model_agent
+from app.agents import feature_agent, model_agent
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
@@ -34,14 +34,21 @@ def _suggest_params(trial: optuna.Trial, model_name: str) -> dict[str, Any]:
     return {}
 
 
-def _pick_binary_threshold(est, X_train: pd.DataFrame, y_arr: np.ndarray, cv, metric: str) -> float:
-    """Tune binary cutoff strictly on CV train probabilities (0.5 default for ROC-AUC)."""
-    if metric == "roc_auc" or not hasattr(est, "predict_proba"):
+def _pick_binary_threshold(est_pipe, X_train: pd.DataFrame, y_arr: np.ndarray, cv, metric: str) -> float:
+    """Tune binary cutoff strictly on OOF CV train probabilities (0.5 default for ROC-AUC)."""
+    if metric == "roc_auc":
         return 0.5
-    proba = cross_val_predict(est, X_train, y_arr, cv=cv, method="predict_proba")[:, 1]
+    inner_model = est_pipe.named_steps["model"] if hasattr(est_pipe, "named_steps") and "model" in est_pipe.named_steps else est_pipe
+    if not hasattr(inner_model, "predict_proba"):
+        return 0.5
+    proba = cross_val_predict(est_pipe, X_train, y_arr, cv=cv, method="predict_proba")[:, 1]
     scorer = accuracy_score if metric == "accuracy" else f1_score
     grid = np.arange(0.15, 0.86, 0.05)
     return round(float(max(grid, key=lambda t: scorer(y_arr, proba >= t))), 2)
+
+
+def _extract_fitted_model(pipe):
+    return pipe.named_steps["model"] if hasattr(pipe, "named_steps") and "model" in pipe.named_steps else pipe
 
 
 def tune_and_select(
@@ -55,45 +62,61 @@ def tune_and_select(
     top_k: int = 2,
     cv_folds: int = 5,
     seed: int = 42,
+    cleaning_plan: Optional[dict[str, Any]] = None,
+    cv_seed: int = 42,
 ) -> dict[str, Any]:
-    """Tune top CV models with Optuna on X_train only, merge into Leaderboard, and fit winner."""
+    """Tune top CV models with Optuna on X_train only (fold-local prep), merge into Leaderboard, and fit winner."""
     _, higher_is_better = model_agent.choose_target_metric(problem_type, override=target_metric)
     direction = "maximize" if higher_is_better else "minimize"
     tuned_entries: list[dict[str, Any]] = []
 
     if problem_type == "clustering":
-        max_k = min(8, max(2, len(X_train) - 1))
+        max_k = min(8, max(2, len(X_train) // 3))
+        n_splits = min(cv_folds, max(2, len(X_train) // 10))
+        kf = KFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
         study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))
 
         def obj_cluster(trial: optuna.Trial) -> float:
             k = trial.suggest_int("n_clusters", 2, max_k)
-            est = model_agent.make_estimator("KMeans_k3", "clustering", params={"n_clusters": k}, seed=seed)
-            labels = est.fit_predict(X_train)
-            if len(set(labels)) < 2:
-                return -1.0
-            return float(silhouette_score(X_train, labels))
+            fold_scores: list[float] = []
+            for tr_idx, va_idx in kf.split(X_train):
+                X_tr_f, X_va_f = X_train.iloc[tr_idx], X_train.iloc[va_idx]
+                pipe = model_agent.build_fold_pipeline(
+                    "KMeans_k3", "clustering", params={"n_clusters": k}, seed=seed, cleaning_plan=cleaning_plan
+                )
+                pipe.fit(X_tr_f)
+                X_va_t = pipe.named_steps["prep"].transform(X_va_f) if hasattr(pipe, "named_steps") else X_va_f
+                labels = pipe.predict(X_va_f)
+                if len(set(labels)) >= 2 and len(X_va_t) > len(set(labels)):
+                    fold_scores.append(float(silhouette_score(X_va_t, labels)))
+            return float(np.mean(fold_scores)) if fold_scores else -1.0
 
         study.optimize(obj_cluster, n_trials=min(n_trials, max(2, max_k - 1)))
         best_k = int(study.best_params["n_clusters"])
         tuned_name = f"KMeans_k{best_k}"
         tuned_entries.append({
+            "entry_id": f"{tuned_name}::optuna_tuned::0",
             "model_name": tuned_name,
             "stage": "optuna_tuned",
             "cv_score": round(float(study.best_value), 4),
             "metric": "silhouette",
             "higher_is_better": True,
+            "benchmark_only": False,
             "params": {"n_clusters": best_k},
         })
         leaderboard = sorted(benchmark_board + tuned_entries, key=lambda r: r["cv_score"], reverse=True)
-        predictable = [r for r in leaderboard if r["model_name"].startswith("KMeans")]
+        predictable = [r for r in leaderboard if not r.get("benchmark_only") and r["model_name"].startswith("KMeans")]
         winner = predictable[0] if predictable else leaderboard[0]
-        best_est = model_agent.make_estimator(winner["model_name"], "clustering", params=winner["params"], seed=seed)
-        best_est.fit(X_train)
+        best_pipe = model_agent.build_fold_pipeline(
+            winner["model_name"], "clustering", params=winner["params"], seed=seed, cleaning_plan=cleaning_plan
+        )
+        best_pipe.fit(X_train)
         return {
             "leaderboard": leaderboard,
             "best_model_name": winner["model_name"],
             "best_params": winner["params"],
-            "best_model": best_est,
+            "best_pipeline": best_pipe,
+            "best_model": _extract_fitted_model(best_pipe),
             "label_encoder": None,
             "threshold": None,
             "higher_is_better": True,
@@ -105,59 +128,68 @@ def tune_and_select(
     if problem_type == "classification":
         y_arr, le = model_agent.encode_target_if_needed(y_train)
         n_classes = int(pd.Series(y_arr).nunique())
-        n_splits = min(cv_folds, max(2, int(pd.Series(y_arr).value_counts().min())))
-        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        min_class = int(pd.Series(y_arr).value_counts().min())
+        if min_class < 2:
+            raise ValueError(f"Smallest training class has only {min_class} sample(s); need >= 2 for StratifiedKFold CV.")
+        n_splits = min(cv_folds, max(2, min_class))
+        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
     else:
         y_arr, le = y_train.to_numpy(), None
         n_classes = 0
         n_splits = min(cv_folds, max(2, len(X_train) // 5))
-        cv = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        cv = KFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
 
     scorer, negate = model_agent._sklearn_scorer(target_metric, n_classes)
-    # Deduplicate candidate names preserving best CV rank
     to_tune: list[str] = []
     for row in benchmark_board:
-        if row["model_name"] not in to_tune:
+        if not row.get("benchmark_only") and row["model_name"] not in to_tune:
             to_tune.append(row["model_name"])
         if len(to_tune) >= top_k:
             break
 
     trials_each = max(2, n_trials // max(len(to_tune), 1))
-    for name in to_tune:
+    for idx, name in enumerate(to_tune):
         study = optuna.create_study(direction=direction, sampler=optuna.samplers.TPESampler(seed=seed))
 
         def objective(trial: optuna.Trial, m_name: str = name) -> float:
             params = _suggest_params(trial, m_name)
-            est = model_agent.make_estimator(m_name, problem_type, balance_strategy=balance_strategy, params=params, seed=seed)
-            score = float(cross_val_score(est, X_train, y_arr, cv=cv, scoring=scorer).mean())
+            pipe = model_agent.build_fold_pipeline(
+                m_name, problem_type, balance_strategy=balance_strategy, params=params, seed=seed, cleaning_plan=cleaning_plan
+            )
+            score = float(cross_val_score(pipe, X_train, y_arr, cv=cv, scoring=scorer).mean())
             return -score if negate else score
 
         study.optimize(objective, n_trials=trials_each)
         tuned_entries.append({
+            "entry_id": f"{name}::optuna_tuned::{idx}",
             "model_name": name,
             "stage": "optuna_tuned",
             "cv_score": round(float(study.best_value), 4),
             "metric": target_metric,
             "higher_is_better": higher_is_better,
+            "benchmark_only": False,
             "params": dict(study.best_params),
         })
 
     leaderboard = sorted(benchmark_board + tuned_entries, key=lambda r: r["cv_score"], reverse=higher_is_better)
-    winner = leaderboard[0]
-    best_est = model_agent.make_estimator(
-        winner["model_name"], problem_type, balance_strategy=balance_strategy, params=winner["params"], seed=seed
+    selectable = [r for r in leaderboard if not r.get("benchmark_only")]
+    winner = selectable[0] if selectable else leaderboard[0]
+    best_pipe = model_agent.build_fold_pipeline(
+        winner["model_name"], problem_type, balance_strategy=balance_strategy,
+        params=winner["params"], seed=seed, cleaning_plan=cleaning_plan,
     )
 
-    threshold = _pick_binary_threshold(best_est, X_train, y_arr, cv, target_metric) if (
+    threshold = _pick_binary_threshold(best_pipe, X_train, y_arr, cv, target_metric) if (
         problem_type == "classification" and n_classes == 2
     ) else None
 
-    best_est.fit(X_train, y_arr)
+    best_pipe.fit(X_train, y_arr)
     return {
         "leaderboard": leaderboard,
         "best_model_name": winner["model_name"],
         "best_params": winner["params"],
-        "best_model": best_est,
+        "best_pipeline": best_pipe,
+        "best_model": _extract_fitted_model(best_pipe),
         "label_encoder": le,
         "threshold": threshold,
         "higher_is_better": higher_is_better,

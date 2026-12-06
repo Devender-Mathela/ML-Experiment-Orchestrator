@@ -11,10 +11,11 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 
 function setStatusBadge(status) {
   const badge = el("status-badge");
-  badge.textContent = status.replace(/_/g, " ");
+  const label = status === "packaged" || status === "deployed" ? "packaged (local inference)" : status.replace(/_/g, " ");
+  badge.textContent = label;
   badge.className = "badge " + (
     status === "waiting_approval" || status === "waiting_deploy_approval" ? "badge-waiting" :
-    status === "approved" || status === "done" || status === "deployed" ? "badge-approved" :
+    status === "approved" || status === "done" || status === "packaged" || status === "deployed" ? "badge-approved" :
     status === "rejected" || status === "failed" ? "badge-rejected" : "badge-idle"
   );
 }
@@ -41,15 +42,19 @@ function renderEvents(events) {
   });
 }
 
-function subscribeEvents(runId) {
-  const es = new EventSource(`${API_BASE}/api/runs/${runId}/events`);
+function subscribeEvents(runId, afterId = 0) {
+  const es = new EventSource(`${API_BASE}/api/runs/${runId}/events?after_id=${afterId}`);
   const collected = [];
   es.onmessage = (e) => {
-    collected.push(JSON.parse(e.data));
+    const ev = JSON.parse(e.data);
+    if (!collected.some((x) => x.event_id && x.event_id === ev.event_id)) {
+      collected.push(ev);
+    }
     renderEvents(collected);
   };
   es.addEventListener("end", () => es.close());
   es.onerror = () => es.close();
+  return es;
 }
 
 function renderQuality(run) {
@@ -226,6 +231,8 @@ function renderHandoff(run) {
     .join("");
 
   const labels = {
+    train_raw: "train_raw.csv",
+    test_raw: "test_raw.csv",
     X_train_ready: "X_train_ready.csv",
     X_test_ready: "X_test_ready.csv",
     y_train: "y_train.csv",
@@ -255,18 +262,57 @@ function renderPhase2(run, insights) {
   el("deploy-section").classList.remove("hidden");
 
   el("mlflow-pill").textContent = run.mlflow_run_id ? `MLflow: ${run.mlflow_run_id.slice(0, 8)}` : "MLflow";
-
+  const isPackaged = run.status === "packaged" || run.status === "deployed";
+  const vm = run.val_metrics || {};
   const tm = run.test_metrics || {};
-  const metricEntries = Object.entries(tm).filter(([, v]) => v !== null && typeof v !== "object");
-  metricEntries.unshift(["Winner", run.best_model_name || "-"], ["Retries", run.retry_count ?? 0]);
+  const activeMap = run.holdout_evaluated && Object.keys(tm).length ? tm : vm;
+
+  if (el("eval-scope-note")) {
+    const modeTag = run.evaluation_mode === "exploratory" ? " [EXPLORATORY: rerun after holdout already revealed]" : "";
+    el("eval-scope-note").textContent = run.holdout_evaluated
+      ? `Holdout test set evaluated once after human winner lock. Validation OOF vs Final Holdout Test shown below.${modeTag}`
+      : `Ranked by Validation OOF (${run.target_metric || "auto"}). Untouched holdout X_test runs once after you lock & package.${modeTag}`;
+  }
+
+  const metricEntries = [
+    ["Selected Candidate", run.best_model_name || "-"],
+    ["Retries", run.retry_count ?? 0],
+  ];
+  Object.entries(vm).forEach(([k, v]) => {
+    if (v !== null && typeof v !== "object" && k !== "evaluation_scope") metricEntries.push([`Val ${k}`, v]);
+  });
+  Object.entries(tm).forEach(([k, v]) => {
+    if (v !== null && typeof v !== "object" && k !== "evaluation_scope") metricEntries.push([`Holdout ${k}`, v]);
+  });
+  if (!metricEntries.length && Object.keys(activeMap).length) {
+    Object.entries(activeMap).forEach(([k, v]) => {
+      if (v !== null && typeof v !== "object") metricEntries.push([k, v]);
+    });
+  }
   el("test-metrics-grid").innerHTML = metricEntries
     .map(([k, v]) => `<div class="stat-card"><div class="stat-label">${esc(k)}</div><div class="stat-val">${esc(v)}</div></div>`)
     .join("");
 
-  const rows = (run.leaderboard || []).map((r, i) =>
-    `<tr><td>${i + 1}</td><td>${esc(r.model_name)}</td><td>${esc(r.stage)}</td><td>${r.cv_score}</td><td><code>${esc(JSON.stringify(r.params || {}))}</code></td></tr>`
-  ).join("");
-  el("leaderboard-table").innerHTML = `<table><tr><th>#</th><th>Model</th><th>Stage</th><th>CV (${esc(run.target_metric)})</th><th>Params</th></tr>${rows}</table>`;
+  const rows = (run.leaderboard || []).map((r, i) => {
+    const isActive = r.model_name === run.best_model_name;
+    const actionBtn = r.benchmark_only
+      ? `<span class="hint">Benchmark-Only</span>`
+      : `<button type="button" class="btn btn-secondary select-model-btn" data-model="${esc(r.model_name)}" data-stage="${esc(r.stage)}" ${isActive ? "disabled" : ""}>${isActive ? "Selected" : "Select"}</button>`;
+    return `<tr><td>${i + 1}</td><td>${esc(r.model_name)}</td><td>${esc(r.stage)}</td><td>${r.cv_score}</td><td><code>${esc(JSON.stringify(r.params || {}))}</code></td><td>${actionBtn}</td></tr>`;
+  }).join("");
+  el("leaderboard-table").innerHTML = `<table><tr><th>#</th><th>Model</th><th>Stage</th><th>CV (${esc(run.target_metric)})</th><th>Params</th><th>Action</th></tr>${rows}</table>`;
+  el("leaderboard-table").querySelectorAll(".select-model-btn").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      await postAction(
+        `${API_BASE}/api/runs/${currentRunId}/select-model`,
+        { model_name: btn.dataset.model, stage: btn.dataset.stage || null },
+        btn,
+        "Selecting...",
+        (updated) => `Switched candidate to ${updated.best_model_name} (Validation OOF updated).`,
+        "deploy-status"
+      );
+    })
+  );
 
   currentInsights = insights || { eval_charts: {} };
   el("insights-report").textContent = run.insights_report || "";
@@ -287,8 +333,8 @@ function renderPhase2(run, insights) {
   );
   if (tabs.length) selectEvalTab(tabs[0][0]);
 
-  if (run.status === "deployed") {
-    el("deploy-revise-btn").disabled = true;
+  if (isPackaged) {
+    el("deploy-revise-btn").disabled = false;
     el("deploy-approve-btn").disabled = true;
     el("deployed-box").classList.remove("hidden");
     el("full-model-download").innerHTML = `<a class="btn-download" href="${API_BASE}/api/runs/${esc(run.run_id)}/download/full_model" download="full_model.joblib">Download full_model.joblib</a>`;
@@ -328,13 +374,13 @@ async function applyRunView(run, loadCharts = true) {
   if (loadCharts) await loadEda(run.run_id);
   renderHitlPlan(run);
 
-  const isPhase1Done = ["approved", "done", "waiting_deploy_approval", "deployed"].includes(run.status);
+  const isPhase1Done = ["approved", "done", "waiting_deploy_approval", "packaged", "deployed"].includes(run.status);
   if (isPhase1Done) {
     showBanner(
       "approved-banner",
-      run.status === "deployed"
-        ? "Model approved & packaged as full_model.joblib!"
-        : "Phase 1B complete! Cleaned datasets & preprocessing pipeline are validated and ready for training."
+      (run.status === "packaged" || run.status === "deployed")
+        ? "Holdout test evaluated once & model packaged as full_model.joblib (ready for local inference)!"
+        : "Phase 1B complete! Split-safe train_raw & preprocessing exports are ready for training."
     );
     el("revise-btn").disabled = true;
     el("approve-btn").disabled = true;
@@ -346,7 +392,7 @@ async function applyRunView(run, loadCharts = true) {
     el("approve-btn").disabled = false;
   }
 
-  if (run.status === "waiting_deploy_approval" || run.status === "deployed") {
+  if (run.status === "waiting_deploy_approval" || run.status === "packaged" || run.status === "deployed") {
     const insRes = await fetch(`${API_BASE}/api/runs/${run.run_id}/insights`);
     const insights = insRes.ok ? await insRes.json() : { eval_charts: {} };
     renderPhase2(run, insights);
@@ -492,13 +538,39 @@ async function refreshHistory() {
 el("load-run-btn")?.addEventListener("click", async () => {
   const rid = el("history-select")?.value;
   if (!rid) return;
-  const res = await fetch(`${API_BASE}/api/runs/${rid}`);
-  if (!res.ok) return;
-  el("profile-frame").dataset.loaded = "";
-  await applyRunView(await res.json(), true);
+  try {
+    const res = await fetch(`${API_BASE}/api/runs/${rid}`);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      showBanner("error-banner", data.detail || `Failed to load run '${rid}' (${res.status})`);
+      return;
+    }
+    el("profile-frame").dataset.loaded = "";
+    await applyRunView(await res.json(), true);
+  } catch (err) {
+    showBanner("error-banner", `Failed to load run: ${err.message}`);
+  }
 });
 
-refreshHistory();
+async function checkServerHealth() {
+  try {
+    if (el("server-status-banner")) {
+      showStatus("server-status-banner", "Connecting to backend (free server may take ~30-60s to wake)...", false);
+    }
+    const res = await fetch(`${API_BASE}/health`);
+    if (res.ok) {
+      const h = await res.json().catch(() => ({}));
+      if (h.db_configured && h.db_connected === false) {
+        showStatus("server-status-banner", "Warning: Postgres database is configured but unreachable; runs will not persist.", true);
+      } else if (el("server-status-banner")) {
+        showStatus("server-status-banner", "", false);
+      }
+    }
+  } catch (_) {}
+  refreshHistory();
+}
+
+checkServerHealth();
 
 el("train-btn").addEventListener("click", async () => {
   if (!currentRunId) return;
@@ -530,35 +602,35 @@ el("deploy-revise-btn").addEventListener("click", async () => {
   );
 });
 
-el("deploy-approve-btn").addEventListener("click", async () => {
-  if (!currentRunId) return;
-  await postAction(
-    `${API_BASE}/api/runs/${currentRunId}/deploy-approve`,
-    {},
-    el("deploy-approve-btn"),
-    "Packaging...",
-    () => "Model approved and packaged as full_model.joblib!",
-    "deploy-status"
-  );
-});
+  el("deploy-approve-btn").addEventListener("click", async () => {
+    if (!currentRunId) return;
+    await postAction(
+      `${API_BASE}/api/runs/${currentRunId}/deploy-approve`,
+      {},
+      el("deploy-approve-btn"),
+      "Evaluating Holdout & Packaging...",
+      () => "Model locked, holdout evaluated once, and packaged as full_model.joblib!",
+      "deploy-status"
+    );
+  });
 
-el("predict-btn").addEventListener("click", async () => {
-  if (!currentRunId) return;
-  try {
-    const record = JSON.parse(el("predict-input").value);
-    const res = await fetch(`${API_BASE}/api/runs/${currentRunId}/predict`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ record }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showBanner("predict-output", data.detail || `Prediction failed (${res.status})`);
-      return;
+  el("predict-btn").addEventListener("click", async () => {
+    if (!currentRunId) return;
+    try {
+      const record = JSON.parse(el("predict-input").value);
+      const res = await fetch(`${API_BASE}/api/runs/${currentRunId}/predict`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ record }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showStatus("predict-output", data.detail || `Prediction failed (${res.status})`, true);
+        return;
+      }
+      const probText = data.probability !== undefined ? ` (probability: ${data.probability})` : "";
+      showStatus("predict-output", `Prediction: ${data.prediction}${probText}`, false);
+    } catch (err) {
+      showStatus("predict-output", `Prediction error: ${err.message}`, true);
     }
-    const probText = data.probability !== undefined ? ` (probability: ${data.probability})` : "";
-    showBanner("predict-output", `Prediction: ${data.prediction}${probText}`);
-  } catch (err) {
-    showBanner("predict-output", `Invalid JSON or request error: ${err.message}`);
-  }
-});
+  });

@@ -43,7 +43,7 @@ def test_leakage_pipeline_learns_only_from_train():
 
 def test_full_api_flow():
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/health").json()["status"] == "ok"
     csv = make_messy().to_csv(index=False)
     r = client.post("/api/runs", files={"file": ("d.csv", csv)}, data={"target": "churn"}).json()
     assert r["status"] == "waiting_approval", r

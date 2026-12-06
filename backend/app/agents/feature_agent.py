@@ -1,8 +1,10 @@
 """Feature & Prep Agent: builds the fit-on-train ColumnTransformer from the approved cleaning plan."""
+from typing import Any
 import pandas as pd
 from feature_engine.encoding import OneHotEncoder, RareLabelEncoder
 from feature_engine.imputation import CategoricalImputer
 from feature_engine.outliers import Winsorizer
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401
 from sklearn.impute import IterativeImputer
@@ -56,3 +58,18 @@ def build_preprocessor(X_train: pd.DataFrame, cleaning_plan: dict | None = None)
         transformers.append(("cat", Pipeline(cat_steps), cat_cols))
 
     return ColumnTransformer(transformers, verbose_feature_names_out=False).set_output(transform="pandas")
+
+
+class PlanPreprocessor(BaseEstimator, TransformerMixin):
+    """Fold-safe wrapper that builds and fits ColumnTransformer strictly inside each CV fold."""
+
+    def __init__(self, cleaning_plan: dict[str, Any] | None = None):
+        self.cleaning_plan = cleaning_plan
+
+    def fit(self, X: pd.DataFrame, y: Any = None):
+        self.ct_ = build_preprocessor(X, self.cleaning_plan)
+        self.ct_.fit(X, y)
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        return self.ct_.transform(X)
