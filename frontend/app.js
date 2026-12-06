@@ -1,4 +1,6 @@
-const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:8000" : "";
+const API_BASE =
+  window.ORCHESTRATOR_API_BASE ||
+  (window.location.protocol === "file:" ? "http://127.0.0.1:8000" : "");
 
 let currentRunId = null;
 let currentEda = null;

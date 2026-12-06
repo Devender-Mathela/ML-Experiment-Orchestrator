@@ -1,0 +1,28 @@
+databases:
+  - name: ml-orchestrator-db
+    databaseName: ml_orchestrator
+    plan: free
+
+services:
+  - type: web
+    name: ml-orchestrator-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.11
+      - key: MPLBACKEND
+        value: Agg
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: ml-orchestrator-db
+          property: connectionString
