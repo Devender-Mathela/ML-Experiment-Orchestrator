@@ -24,9 +24,16 @@ _SYNC_FIELDS = (
 
 
 def _sync_legacy_plan(state: RunState) -> None:
-    """Populate `state.plan` for backwards compatibility with existing Phase 1 consumers."""
+    """Populate `state.plan` with metric info, available models, and backwards-compatible Phase 1 fields."""
+    from app.agents import model_agent
+
     city_col = cleaning.find_text_column(state.df, state.target) if state.df is not None else None
     suggested = state.canonical_lists.get(city_col, []) if city_col else []
+    ptype = state.problem_type or "classification"
+    cands = [
+        {"name": m, "benchmark_only": (m == "Agglomerative_k3")}
+        for m in model_agent.candidate_names(ptype)
+    ]
     state.plan = {
         "problem_type": state.problem_type,
         "profile": state.quality_report.get("profile", {}),
@@ -34,6 +41,8 @@ def _sync_legacy_plan(state: RunState) -> None:
         "city_column": city_col,
         "suggested_cities": suggested,
         "cleaning_plan": state.cleaning_plan,
+        "suggested_metric": model_agent.metric_resolution_details(ptype, state.goal),
+        "available_models": cands,
         "steps_after_approval": [
             "strip + lowercase text",
             "rapidfuzz canonical map",
@@ -87,6 +96,7 @@ def revise_phase1a(
     state: RunState,
     feedback: str = "",
     canonical_overrides: dict[str, list[str]] | None = None,
+    typed_overrides: dict[str, Any] | None = None,
 ) -> RunState:
     """Resume pre_transform_checkpoint with action='revise' to loop back to Data Cleaning Agent."""
     if state.status not in {"waiting_approval", "changes_requested"}:
@@ -95,7 +105,12 @@ def revise_phase1a(
     with db.open_checkpointer() as cp:
         compiled = lg.build_orchestrator_graph(cp)
         res = compiled.invoke(
-            Command(resume={"action": "revise", "feedback": feedback, "canonical_lists": canonical_overrides}),
+            Command(resume={
+                "action": "revise",
+                "feedback": feedback,
+                "canonical_lists": canonical_overrides,
+                "typed_overrides": typed_overrides or {},
+            }),
             config=_thread_cfg(state),
         )
     return _apply_graph_output(state, res)
@@ -121,6 +136,10 @@ def run_phase1b(
     train_baseline: bool = False,
     auto_train: bool = False,
     canonical_lists: dict[str, list[str]] | None = None,
+    target_metric: Optional[str] = None,
+    target_threshold: Optional[float] = None,
+    n_trials: Optional[int] = None,
+    selected_models: Optional[list[str]] = None,
 ) -> RunState:
     """Resume pre_transform_checkpoint to execute Phase 1B (and optionally auto-continue into Phase 2)."""
     with db.open_checkpointer() as cp:
@@ -132,6 +151,10 @@ def run_phase1b(
                 "train_baseline": train_baseline,
                 "auto_train": auto_train,
                 "canonical_lists": canonical_lists or state.canonical_lists,
+                "target_metric": target_metric,
+                "target_threshold": target_threshold,
+                "n_trials": n_trials,
+                "selected_models": selected_models,
             }),
             config=_thread_cfg(state),
         )
@@ -186,12 +209,13 @@ def _reenter_from_packaged(compiled, state: RunState, resume_payload: dict[str, 
         leaderboard=state.leaderboard,
         selected_models=cur_vals.get("selected_models") or None,
     )
-    if resume_payload.get("picked_model_name"):
+    if resume_payload.get("picked_model_name") or resume_payload.get("picked_entry_id"):
         updates = {
             "deploy_action": "select_model",
             "revision_notes": notes,
-            "picked_model_name": resume_payload["picked_model_name"],
+            "picked_model_name": resume_payload.get("picked_model_name"),
             "picked_model_stage": resume_payload.get("picked_model_stage"),
+            "picked_entry_id": resume_payload.get("picked_entry_id"),
             "evaluation_mode": "exploratory",
             "holdout_evaluated": True,
         }
@@ -260,6 +284,7 @@ def select_model(
     out_dir: Path,
     model_name: str,
     stage: Optional[str] = None,
+    entry_id: Optional[str] = None,
 ) -> RunState:
     """Manually pick a model from the leaderboard before final holdout evaluation & packaging."""
     if state.status not in {"waiting_deploy_approval", "packaged", "deployed"}:
@@ -270,6 +295,7 @@ def select_model(
         "feedback": f"Manual selection: {model_name}",
         "picked_model_name": model_name,
         "picked_model_stage": stage,
+        "picked_entry_id": entry_id,
     }
     with db.open_checkpointer() as cp:
         compiled = lg.build_orchestrator_graph(cp)

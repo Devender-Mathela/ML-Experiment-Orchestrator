@@ -45,6 +45,9 @@ async def unhandled_exception_handler(_request: Request, exc: Exception):
 class RevisionRequest(BaseModel):
     feedback: str = ""
     canonical_lists: dict[str, list[str]] | None = None
+    outlier_method: str | None = None
+    balance_strategy: str | None = None
+    drop_duplicates: bool | None = None
 
 
 class Approval(BaseModel):
@@ -53,6 +56,10 @@ class Approval(BaseModel):
     apply_transforms: bool = True
     train_baseline: bool = False
     auto_train: bool = False
+    target_metric: str | None = None
+    target_threshold: float | None = None
+    n_trials: int | None = None
+    selected_models: list[str] | None = None
 
 
 class TrainRequest(BaseModel):
@@ -73,6 +80,7 @@ class DeployRevisionRequest(BaseModel):
 class SelectModelRequest(BaseModel):
     model_name: str
     stage: str | None = None
+    entry_id: str | None = None
 
 
 class PredictRequest(BaseModel):
@@ -270,13 +278,26 @@ def request_changes(run_id: str, body: RevisionRequest, async_run: bool = Query(
     state = _get(run_id)
     if state.status not in {"waiting_approval", "changes_requested"}:
         raise HTTPException(409, f"cannot request changes while status is '{state.status}'")
+    typed_ov = {
+        k: v
+        for k, v in {
+            "outlier_method": body.outlier_method,
+            "balance_strategy": body.balance_strategy,
+            "drop_duplicates": body.drop_duplicates,
+        }.items()
+        if v is not None
+    }
     if async_run:
         return _launch_job(
             state, "revise_phase1a",
-            lambda: orchestrator.revise_phase1a(state, feedback=body.feedback, canonical_overrides=body.canonical_lists),
+            lambda: orchestrator.revise_phase1a(
+                state, feedback=body.feedback, canonical_overrides=body.canonical_lists, typed_overrides=typed_ov
+            ),
         )
     try:
-        orchestrator.revise_phase1a(state, feedback=body.feedback, canonical_overrides=body.canonical_lists)
+        orchestrator.revise_phase1a(
+            state, feedback=body.feedback, canonical_overrides=body.canonical_lists, typed_overrides=typed_ov
+        )
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return state.to_view()
@@ -312,6 +333,10 @@ def approve(run_id: str, body: Approval, async_run: bool = Query(False)):
                 train_baseline=body.train_baseline,
                 auto_train=body.auto_train,
                 canonical_lists=merged_canon,
+                target_metric=body.target_metric,
+                target_threshold=body.target_threshold,
+                n_trials=body.n_trials,
+                selected_models=body.selected_models,
             ),
         )
     orchestrator.run_phase1b(
@@ -320,6 +345,10 @@ def approve(run_id: str, body: Approval, async_run: bool = Query(False)):
         train_baseline=body.train_baseline,
         auto_train=body.auto_train,
         canonical_lists=merged_canon,
+        target_metric=body.target_metric,
+        target_threshold=body.target_threshold,
+        n_trials=body.n_trials,
+        selected_models=body.selected_models,
     )
     return state.to_view()
 
@@ -398,7 +427,9 @@ def select_leaderboard_model(run_id: str, body: SelectModelRequest):
     """Manually pick a candidate from the leaderboard on validation metrics before final holdout lock."""
     state = _get(run_id)
     try:
-        orchestrator.select_model(state, runner.run_dir(state), model_name=body.model_name, stage=body.stage)
+        orchestrator.select_model(
+            state, runner.run_dir(state), model_name=body.model_name, stage=body.stage, entry_id=body.entry_id
+        )
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return state.to_view()

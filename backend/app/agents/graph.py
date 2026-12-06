@@ -41,6 +41,7 @@ class OrchestratorState(TypedDict, total=False):
     cleaning_plan: dict[str, Any]
     canonical_lists: dict[str, list[str]]
     canonical_overrides: dict[str, list[str]]
+    typed_cleaning_overrides: dict[str, Any]
     revision_notes: list[str]
     reasoning: str
     web_research: list[dict[str, Any]]
@@ -66,6 +67,8 @@ class OrchestratorState(TypedDict, total=False):
     balance_override: Optional[str]
     picked_model_name: Optional[str]
     picked_model_stage: Optional[str]
+    picked_entry_id: Optional[str]
+    phase2_diff: list[dict[str, Any]]
     cur_balance: str
     cur_trials: int
     locked_no_smote: bool
@@ -197,12 +200,16 @@ def cleaning_plan_node(state: OrchestratorState) -> dict[str, Any]:
         revision_notes=state.get("revision_notes", []),
         canonical_overrides=state.get("canonical_overrides") or None,
         current_plan=state.get("cleaning_plan") or None,
+        typed_overrides=state.get("typed_cleaning_overrides") or None,
     )
     events = _append_event({**state, "events": events}, "cleaning_agent", "Cleaning plan ready (raw data untouched)", status="done")
+    if plan.get("revision_warning"):
+        events = _append_event({**state, "events": events}, "warning", plan["revision_warning"], status="waiting")
     events = _append_event({**state, "events": events}, "checkpoint", "Waiting for human pre-transform approval", status="waiting")
     return {
         "cleaning_plan": plan,
         "canonical_lists": canonical_lists,
+        "typed_cleaning_overrides": {},
         "reasoning": plan.get("reasoning", ""),
         "web_research": plan.get("web_research", []),
         "status": "waiting_approval",
@@ -229,6 +236,7 @@ def pre_transform_checkpoint(state: OrchestratorState) -> dict[str, Any]:
             "status": "changes_requested",
             "revision_notes": notes,
             "canonical_overrides": overrides,
+            "typed_cleaning_overrides": dict(resume.get("typed_overrides") or {}),
             "events": events,
         }
 
@@ -237,7 +245,7 @@ def pre_transform_checkpoint(state: OrchestratorState) -> dict[str, Any]:
         canon.update(resume["canonical_lists"])
     apply_tf = bool(resume.get("apply_transforms", True))
     events = _append_event(state, "approved", "Human approved pre-transform cleaning plan", status="done")
-    return {
+    out_updates: dict[str, Any] = {
         "pre_action": "approve",
         "canonical_lists": canon,
         "apply_transforms": apply_tf,
@@ -246,6 +254,10 @@ def pre_transform_checkpoint(state: OrchestratorState) -> dict[str, Any]:
         "status": "running" if apply_tf else "approved",
         "events": events,
     }
+    for k in ("target_metric", "target_threshold", "n_trials", "selected_models"):
+        if k in resume and resume[k] is not None:
+            out_updates[k] = resume[k]
+    return out_updates
 
 
 def preprocessing_and_split_node(state: OrchestratorState) -> dict[str, Any]:
@@ -346,7 +358,8 @@ def training_handoff_gate(state: OrchestratorState) -> dict[str, Any]:
 
 def phase2_plan_node(state: OrchestratorState) -> dict[str, Any]:
     ptype = state.get("problem_type") or "classification"
-    metric, hib = model_agent.choose_target_metric(ptype, state.get("goal", ""), override=state.get("target_metric"))
+    metric_info = model_agent.metric_resolution_details(ptype, state.get("goal", ""), override=state.get("target_metric"))
+    metric, hib, metric_source = metric_info["metric"], metric_info["higher_is_better"], metric_info["source"]
     thresh = state.get("target_threshold")
     if thresh is None:
         thresh = evaluation_agent.default_threshold(ptype, metric)
@@ -358,6 +371,8 @@ def phase2_plan_node(state: OrchestratorState) -> dict[str, Any]:
     locked_no_smote = _has_no_smote_lock(
         state.get("goal", ""), list(state.get("revision_notes", [])), state.get("cleaning_plan")
     )
+    if locked_no_smote and bal == "smote":
+        bal = "none"
     eval_mode = "exploratory" if state.get("holdout_evaluated") else state.get("evaluation_mode", "standard")
 
     research = list(state.get("web_research", []))
@@ -366,14 +381,21 @@ def phase2_plan_node(state: OrchestratorState) -> dict[str, Any]:
 
     events = _append_event(
         state, "phase2_plan",
-        f"Phase 2 started on fold-local train_raw (metric={metric}, threshold={thresh}, trials={n_trials}, mode={eval_mode})",
+        f"Phase 2 started on fold-local train_raw (metric={metric} [{metric_source}], threshold={thresh}, trials={n_trials}, mode={eval_mode})",
     )
     return {
         "status": "running_phase2",
         "target_metric": metric,
         "target_threshold": thresh,
         "higher_is_better": hib,
-        "model_plan": {"metric": metric, "threshold": thresh, "n_trials": n_trials, "selected_models": selected_models},
+        "model_plan": {
+            "metric": metric,
+            "metric_source": metric_source,
+            "threshold": thresh,
+            "n_trials": n_trials,
+            "selected_models": selected_models,
+            "last_diff": list(state.get("phase2_diff") or []),
+        },
         "retry_count": 0,
         "cur_trials": n_trials,
         "top_k": top_k,
@@ -586,40 +608,61 @@ def deploy_checkpoint(state: OrchestratorState) -> dict[str, Any]:
             selected_models=state.get("selected_models") or None,
         )
         sub_action = parsed.get("action", "revise")
-        if resume.get("picked_model_name"):
+        if resume.get("picked_model_name") or resume.get("picked_entry_id"):
             sub_action = "select_model"
-            parsed["picked_model_name"] = resume["picked_model_name"]
+            parsed["picked_model_name"] = resume.get("picked_model_name")
             parsed["picked_model_stage"] = resume.get("picked_model_stage")
+            parsed["picked_entry_id"] = resume.get("picked_entry_id")
 
         note_reason = parsed.get("reasoning") or fb or "updated tuning settings"
         eval_mode = "exploratory" if state.get("holdout_evaluated") else state.get("evaluation_mode", "standard")
-        if sub_action == "select_model" and parsed.get("picked_model_name"):
-            picked = parsed["picked_model_name"]
+        if sub_action == "select_model" and (parsed.get("picked_model_name") or parsed.get("picked_entry_id")):
+            picked = parsed.get("picked_model_name") or parsed.get("picked_entry_id")
             events = _append_event(state, "model_select", f"Switched validation candidate to {picked}: {note_reason}")
             return {
                 "deploy_action": "select_model",
                 "revision_notes": notes,
-                "picked_model_name": picked,
+                "picked_model_name": parsed.get("picked_model_name"),
                 "picked_model_stage": parsed.get("picked_model_stage"),
+                "picked_entry_id": parsed.get("picked_entry_id"),
                 "evaluation_mode": eval_mode,
                 "reasoning": note_reason,
                 "events": events,
             }
 
+        new_metric = resume.get("target_metric") or parsed.get("target_metric") or state.get("target_metric")
+        new_thresh = (
+            resume["target_threshold"]
+            if resume.get("target_threshold") is not None
+            else (parsed["target_threshold"] if parsed.get("target_threshold") is not None else state.get("target_threshold"))
+        )
+        new_trials = int(parsed.get("n_trials") or resume.get("n_trials") or state.get("n_trials") or 16)
+        new_models = resume.get("selected_models") or parsed.get("selected_models") or state.get("selected_models") or []
+        new_bal = parsed.get("balance_strategy") or state.get("balance_override")
+        if state.get("locked_no_smote") and new_bal == "smote" and not resume.get("allow_smote"):
+            new_bal = "none"
+        diff = []
+        for field, old_v, new_v in [
+            ("target_metric", state.get("target_metric"), new_metric),
+            ("target_threshold", state.get("target_threshold"), new_thresh),
+            ("n_trials", state.get("n_trials"), new_trials),
+            ("selected_models", state.get("selected_models") or [], new_models),
+            ("balance_strategy", state.get("cur_balance"), new_bal or state.get("cur_balance")),
+        ]:
+            if old_v != new_v:
+                diff.append({"field": field, "before": old_v, "after": new_v})
+
         events = _append_event(state, "phase2_revision", f"Retraining Phase 2 on validation folds: {note_reason}")
         return {
             "deploy_action": "revise",
             "revision_notes": notes,
-            "target_metric": resume.get("target_metric") or parsed.get("target_metric") or state.get("target_metric"),
-            "target_threshold": (
-                resume["target_threshold"]
-                if resume.get("target_threshold") is not None
-                else (parsed["target_threshold"] if parsed.get("target_threshold") is not None else state.get("target_threshold"))
-            ),
-            "n_trials": int(parsed.get("n_trials") or resume.get("n_trials") or state.get("n_trials") or 16),
+            "target_metric": new_metric,
+            "target_threshold": new_thresh,
+            "n_trials": new_trials,
             "top_k_override": parsed.get("top_k") or state.get("top_k_override"),
-            "selected_models": resume.get("selected_models") or parsed.get("selected_models") or state.get("selected_models") or [],
-            "balance_override": parsed.get("balance_strategy") or state.get("balance_override"),
+            "selected_models": new_models,
+            "balance_override": new_bal,
+            "phase2_diff": diff,
             "evaluation_mode": eval_mode,
             "reasoning": note_reason,
             "events": events,
@@ -634,14 +677,19 @@ def select_model_node(state: OrchestratorState) -> dict[str, Any]:
     out_dir = Path(state["out_dir"])
     ptype = state.get("problem_type") or "classification"
     board = state.get("leaderboard", [])
+    target_id = state.get("picked_entry_id")
     target_name = state.get("picked_model_name")
     target_stage = state.get("picked_model_stage")
 
-    matches = [r for r in board if r["model_name"] == target_name and (not target_stage or r.get("stage") == target_stage)]
-    if not matches:
+    matches = [r for r in board if target_id and r.get("entry_id") == target_id]
+    if not matches and target_name:
+        matches = [r for r in board if r["model_name"] == target_name and (not target_stage or r.get("stage") == target_stage)]
+    if not matches and target_name:
         matches = [r for r in board if r["model_name"] == target_name]
+    if not matches:
+        raise ValueError(f"Requested model '{target_id or target_name}' was not found on the leaderboard.")
     tuned_matches = [r for r in matches if r.get("stage") == "optuna_tuned"]
-    entry = (tuned_matches or matches or board)[0]
+    entry = (tuned_matches or matches)[0]
     if entry.get("benchmark_only"):
         raise ValueError(f"Model '{entry['model_name']}' is benchmark-only and cannot be packaged for prediction.")
 

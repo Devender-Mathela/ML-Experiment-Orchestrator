@@ -193,6 +193,41 @@ function renderHitlPlan(run) {
         `;
       }).join("")
     : `<p class="hint">No low-cardinality text columns require fuzzy canonical mapping.</p>`;
+
+  const diffBox = el("plan-diff-box");
+  if (diffBox) {
+    const diffs = p.last_diff || [];
+    if (p.revision_warning) {
+      showStatus("plan-diff-box", p.revision_warning, true);
+    } else if (diffs.length) {
+      const txt = diffs.map((d) => `${d.field}: ${d.before} -> ${d.after}`).join(" | ");
+      showStatus("plan-diff-box", `Applied changes: ${txt}`, false);
+    } else {
+      showStatus("plan-diff-box", "", false);
+    }
+  }
+
+  const metricInfo = run.plan?.suggested_metric;
+  if (metricInfo && el("auto-train-metric") && !el("auto-train-metric").value) {
+    el("auto-train-metric").value = metricInfo.metric || "";
+  }
+  renderModelCheckboxes("auto-candidate-models", run.plan?.available_models || [], "auto");
+}
+
+function renderModelCheckboxes(containerId, models, prefix) {
+  const box = el(containerId);
+  if (!box || !models.length) return;
+  box.innerHTML = `<span>Candidate Models <small>(uncheck to exclude before training)</small></span>` +
+    `<div style="display:flex;flex-wrap:wrap;gap:10px;font-weight:400;">` +
+    models.map((m) =>
+      `<label class="inline-check"><input type="checkbox" data-model-pick="${esc(prefix)}" value="${esc(m.name)}" checked /> ${esc(m.name)}${m.benchmark_only ? " <small>(Benchmark-Only)</small>" : ""}</label>`
+    ).join("") + `</div>`;
+}
+
+function readSelectedModels(prefix) {
+  const checked = [];
+  document.querySelectorAll(`input[data-model-pick="${prefix}"]:checked`).forEach((c) => checked.push(c.value));
+  return checked.length ? checked : null;
 }
 
 function readCanonicalInputs() {
@@ -246,6 +281,15 @@ function renderHandoff(run) {
     .filter(([key]) => artifacts[key])
     .map(([key, label]) => `<a class="btn-download" href="${API_BASE}/api/runs/${esc(run.run_id)}/download/${key}" download="${label}">${label}</a>`)
     .join("");
+
+  const metricInfo = run.plan?.suggested_metric;
+  if (metricInfo && el("train-metric")) {
+    if (!el("train-metric").value) el("train-metric").value = metricInfo.metric || "";
+    if (el("metric-detected-hint")) {
+      el("metric-detected-hint").textContent = `(Auto from ${metricInfo.source || "goal"}: ${(metricInfo.metric || "").toUpperCase()})`;
+    }
+  }
+  renderModelCheckboxes("candidate-models-box", run.plan?.available_models || [], "manual");
 }
 
 function selectEvalTab(tabKey) {
@@ -269,9 +313,13 @@ function renderPhase2(run, insights) {
 
   if (el("eval-scope-note")) {
     const modeTag = run.evaluation_mode === "exploratory" ? " [EXPLORATORY: rerun after holdout already revealed]" : "";
+    const mSrc = run.model_plan?.metric_source ? ` [${run.model_plan.metric_source}]` : "";
+    const pDiff = (run.model_plan?.last_diff || []).length
+      ? " | Changes: " + run.model_plan.last_diff.map((d) => `${d.field}: ${JSON.stringify(d.before)} -> ${JSON.stringify(d.after)}`).join(", ")
+      : "";
     el("eval-scope-note").textContent = run.holdout_evaluated
-      ? `Holdout test set evaluated once after human winner lock. Validation OOF vs Final Holdout Test shown below.${modeTag}`
-      : `Ranked by Validation OOF (${run.target_metric || "auto"}). Untouched holdout X_test runs once after you lock & package.${modeTag}`;
+      ? `Holdout test set evaluated once after human winner lock. Validation OOF vs Final Holdout Test shown below (Objective: ${run.target_metric || "auto"}${mSrc}).${modeTag}${pDiff}`
+      : `Ranked by Validation OOF (${run.target_metric || "auto"}${mSrc}). Untouched holdout X_test runs once after you lock & package.${modeTag}${pDiff}`;
   }
 
   const metricEntries = [
@@ -297,7 +345,7 @@ function renderPhase2(run, insights) {
     const isActive = r.model_name === run.best_model_name;
     const actionBtn = r.benchmark_only
       ? `<span class="hint">Benchmark-Only</span>`
-      : `<button type="button" class="btn btn-secondary select-model-btn" data-model="${esc(r.model_name)}" data-stage="${esc(r.stage)}" ${isActive ? "disabled" : ""}>${isActive ? "Selected" : "Select"}</button>`;
+      : `<button type="button" class="btn btn-secondary select-model-btn" data-entry-id="${esc(r.entry_id || "")}" data-model="${esc(r.model_name)}" data-stage="${esc(r.stage)}" ${isActive ? "disabled" : ""}>${isActive ? "Selected" : "Select"}</button>`;
     return `<tr><td>${i + 1}</td><td>${esc(r.model_name)}</td><td>${esc(r.stage)}</td><td>${r.cv_score}</td><td><code>${esc(JSON.stringify(r.params || {}))}</code></td><td>${actionBtn}</td></tr>`;
   }).join("");
   el("leaderboard-table").innerHTML = `<table><tr><th>#</th><th>Model</th><th>Stage</th><th>CV (${esc(run.target_metric)})</th><th>Params</th><th>Action</th></tr>${rows}</table>`;
@@ -305,7 +353,7 @@ function renderPhase2(run, insights) {
     btn.addEventListener("click", async () => {
       await postAction(
         `${API_BASE}/api/runs/${currentRunId}/select-model`,
-        { model_name: btn.dataset.model, stage: btn.dataset.stage || null },
+        { model_name: btn.dataset.model, stage: btn.dataset.stage || null, entry_id: btn.dataset.entryId || null },
         btn,
         "Selecting...",
         (updated) => `Switched candidate to ${updated.best_model_name} (Validation OOF updated).`,
@@ -403,6 +451,29 @@ async function applyRunView(run, loadCharts = true) {
   }
 }
 
+const asyncSuffix = () => (typeof setTimeout === "function" && !window.__SYNC_MODE__ ? "?async_run=true" : "");
+
+async function resolveJobIfQueued(initialData) {
+  if (!initialData || !initialData.job_id || initialData.status !== "running") return initialData;
+  const es = subscribeEvents(initialData.run_id, 0);
+  try {
+    while (true) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const jRes = await fetch(`${API_BASE}/api/jobs/${initialData.job_id}`);
+      if (jRes.ok) {
+        const job = await jRes.json();
+        if (job.status === "failed") throw new Error(job.error || "Background job failed");
+        if (job.status === "succeeded") break;
+      }
+    }
+    const rRes = await fetch(`${API_BASE}/api/runs/${initialData.run_id}`);
+    if (!rRes.ok) throw new Error(`Failed to fetch completed run (${rRes.status})`);
+    return await rRes.json();
+  } finally {
+    if (es && typeof es.close === "function") es.close();
+  }
+}
+
 el("upload-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const file = el("csv-file").files[0];
@@ -422,25 +493,28 @@ el("upload-form").addEventListener("submit", async (e) => {
   fd.append("target", el("target-input").value.trim());
   fd.append("goal", el("goal-input").value.trim());
 
+  const url = `${API_BASE}/api/runs${asyncSuffix()}`;
   try {
-    const res = await fetch(`${API_BASE}/api/runs`, { method: "POST", body: fd });
-    let run = null;
+    const res = await fetch(url, { method: "POST", body: fd });
+    let payload = null;
     if (typeof res.text === "function") {
       const text = await res.text();
       try {
-        run = text ? JSON.parse(text) : null;
+        payload = text ? JSON.parse(text) : null;
       } catch (_) {
         throw new Error(`HTTP ${res.status}: ${text.slice(0, 140) || "non-JSON response"}`);
       }
     } else {
-      run = await res.json();
+      payload = await res.json();
     }
-    if (!res.ok || !run) {
-      throw new Error((run && run.detail) || `HTTP ${res.status}`);
+    if (!res.ok || !payload) {
+      throw new Error((payload && payload.detail) || `HTTP ${res.status}`);
     }
+    if (payload.run_id) el("pipeline-section").classList.remove("hidden");
+    const run = await resolveJobIfQueued(payload);
     await applyRunView(run, true);
     refreshHistory();
-    if (run.run_id) subscribeEvents(run.run_id);
+    if (run.run_id && !payload.job_id) subscribeEvents(run.run_id);
   } catch (err) {
     showBanner("error-banner", `Request failed: ${err.message}`);
   } finally {
@@ -467,15 +541,16 @@ async function postAction(url, body, btn, busyLabel, successMsg, statusId = "hit
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const data = await res.json().catch(() => ({}));
+    const rawData = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = res.status === 404
         ? "Run not found (server may have reloaded). Please re-upload your CSV."
-        : (data.detail || `Request failed (${res.status})`);
+        : (rawData.detail || `Request failed (${res.status})`);
       showBanner("error-banner", msg);
       showStatus(statusId, msg, true);
       return;
     }
+    const data = await resolveJobIfQueued(rawData);
     await applyRunView(data, false);
     ok = true;
     if (successMsg) showStatus(statusId, successMsg(data), false);
@@ -491,32 +566,50 @@ async function postAction(url, body, btn, busyLabel, successMsg, statusId = "hit
 
 el("revise-btn").addEventListener("click", async () => {
   if (!currentRunId) return;
+  const dupesVal = el("revise-dupes")?.value;
   await postAction(
-    `${API_BASE}/api/runs/${currentRunId}/request-changes`,
+    `${API_BASE}/api/runs/${currentRunId}/request-changes${asyncSuffix()}`,
     {
       feedback: el("feedback-input").value.trim(),
       canonical_lists: readCanonicalInputs(),
+      outlier_method: el("revise-outlier")?.value || null,
+      balance_strategy: el("revise-balance")?.value || null,
+      drop_duplicates: dupesVal === "true" ? true : (dupesVal === "false" ? false : null),
     },
     el("revise-btn"),
     "Updating...",
     (run) => {
       el("feedback-input").value = "";
       const p = run.cleaning_plan || {};
-      return `Plan updated — Outliers: ${p.outliers?.method || "iqr"}, Balance: ${p.balancing?.strategy || "none"}.`;
+      return p.revision_warning
+        ? p.revision_warning
+        : `Plan updated — Outliers: ${p.outliers?.method || "iqr"}, Balance: ${p.balancing?.strategy || "none"}, Dupes: ${p.duplicates?.action || "drop_duplicates"}.`;
     }
   );
 });
 
+el("auto-train-check")?.addEventListener("change", () => {
+  el("auto-train-options")?.classList.toggle("hidden", !el("auto-train-check").checked);
+});
+
 el("approve-btn").addEventListener("click", async () => {
   if (!currentRunId) return;
+  const autoOn = Boolean(el("auto-train-check")?.checked);
+  const autoThresh = el("auto-train-threshold")?.value?.trim();
+  const payload = {
+    canonical_lists: readCanonicalInputs(),
+    apply_transforms: true,
+    train_baseline: false,
+    auto_train: autoOn,
+  };
+  if (autoOn) {
+    payload.target_metric = el("auto-train-metric")?.value || null;
+    payload.target_threshold = autoThresh ? Number(autoThresh) : null;
+    payload.selected_models = readSelectedModels("auto");
+  }
   await postAction(
-    `${API_BASE}/api/runs/${currentRunId}/approve`,
-    {
-      canonical_lists: readCanonicalInputs(),
-      apply_transforms: true,
-      train_baseline: false,
-      auto_train: Boolean(el("auto-train-check")?.checked),
-    },
+    `${API_BASE}/api/runs/${currentRunId}/approve${asyncSuffix()}`,
+    payload,
     el("approve-btn"),
     "Applying..."
   );
@@ -576,11 +669,12 @@ el("train-btn").addEventListener("click", async () => {
   if (!currentRunId) return;
   const threshVal = el("train-threshold").value.trim();
   await postAction(
-    `${API_BASE}/api/runs/${currentRunId}/train`,
+    `${API_BASE}/api/runs/${currentRunId}/train${asyncSuffix()}`,
     {
       target_metric: el("train-metric").value || null,
       target_threshold: threshVal ? Number(threshVal) : null,
       n_trials: 12,
+      selected_models: readSelectedModels("manual"),
     },
     el("train-btn"),
     "Training & Tuning..."
@@ -590,7 +684,7 @@ el("train-btn").addEventListener("click", async () => {
 el("deploy-revise-btn").addEventListener("click", async () => {
   if (!currentRunId) return;
   await postAction(
-    `${API_BASE}/api/runs/${currentRunId}/deploy-request-changes`,
+    `${API_BASE}/api/runs/${currentRunId}/deploy-request-changes${asyncSuffix()}`,
     { feedback: el("deploy-feedback").value.trim(), n_trials: 16 },
     el("deploy-revise-btn"),
     "Retraining...",
@@ -605,7 +699,7 @@ el("deploy-revise-btn").addEventListener("click", async () => {
   el("deploy-approve-btn").addEventListener("click", async () => {
     if (!currentRunId) return;
     await postAction(
-      `${API_BASE}/api/runs/${currentRunId}/deploy-approve`,
+      `${API_BASE}/api/runs/${currentRunId}/deploy-approve${asyncSuffix()}`,
       {},
       el("deploy-approve-btn"),
       "Evaluating Holdout & Packaging...",

@@ -1,16 +1,13 @@
 """Optuna Tuning & Leaderboard Agent: tunes top CV candidates strictly on train and ranks all models."""
 from typing import Any, Optional
 import numpy as np
-import optuna
 import pandas as pd
 from sklearn.metrics import accuracy_score, f1_score, silhouette_score
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_predict, cross_val_score
-from app.agents import feature_agent, model_agent
-
-optuna.logging.set_verbosity(optuna.logging.WARNING)
+from app.agents import model_agent
 
 
-def _suggest_params(trial: optuna.Trial, model_name: str) -> dict[str, Any]:
+def _suggest_params(trial: Any, model_name: str) -> dict[str, Any]:
     if model_name == "LogisticRegression":
         return {"C": trial.suggest_float("C", 0.05, 10.0, log=True)}
     if model_name == "Ridge":
@@ -66,6 +63,9 @@ def tune_and_select(
     cv_seed: int = 42,
 ) -> dict[str, Any]:
     """Tune top CV models with Optuna on X_train only (fold-local prep), merge into Leaderboard, and fit winner."""
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+
     _, higher_is_better = model_agent.choose_target_metric(problem_type, override=target_metric)
     direction = "maximize" if higher_is_better else "minimize"
     tuned_entries: list[dict[str, Any]] = []
@@ -76,7 +76,7 @@ def tune_and_select(
         kf = KFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
         study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))
 
-        def obj_cluster(trial: optuna.Trial) -> float:
+        def obj_cluster(trial) -> float:
             k = trial.suggest_int("n_clusters", 2, max_k)
             fold_scores: list[float] = []
             for tr_idx, va_idx in kf.split(X_train):
@@ -151,7 +151,7 @@ def tune_and_select(
     for idx, name in enumerate(to_tune):
         study = optuna.create_study(direction=direction, sampler=optuna.samplers.TPESampler(seed=seed))
 
-        def objective(trial: optuna.Trial, m_name: str = name) -> float:
+        def objective(trial, m_name: str = name) -> float:
             params = _suggest_params(trial, m_name)
             pipe = model_agent.build_fold_pipeline(
                 m_name, problem_type, balance_strategy=balance_strategy, params=params, seed=seed, cleaning_plan=cleaning_plan

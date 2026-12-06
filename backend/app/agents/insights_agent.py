@@ -7,14 +7,10 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 import plotly.express as px
-import shap
 from sklearn.inspection import permutation_importance
 
 from app import config
 from app.agents import llm_tools
-
-os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
-import mlflow  # noqa: E402
 
 
 def _mean_abs_shap(vals: Any) -> np.ndarray:
@@ -46,6 +42,7 @@ def compute_shap_summary(
         method = "cluster_centroid_spread"
     else:
         try:
+            import shap
             name = type(best_model).__name__
             if name in {"LogisticRegression", "Ridge"}:
                 explainer = shap.LinearExplainer(best_model, bg)
@@ -163,6 +160,9 @@ def log_to_mlflow(
     evaluation_mode: str = "standard",
 ) -> str:
     """Log Phase 2 params, separate val vs holdout test metrics, leaderboard, SHAP summary, and model to MLflow."""
+    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+    import mlflow
+
     mlruns_dir.mkdir(parents=True, exist_ok=True)
     pg_url = config.sqlalchemy_database_url()
     db_uri = pg_url if pg_url else f"sqlite:///{(mlruns_dir / 'mlflow.db').resolve().as_posix()}"

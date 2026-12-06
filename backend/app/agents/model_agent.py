@@ -16,28 +16,51 @@ from sklearn.metrics import silhouette_score
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder
-from xgboost import XGBClassifier, XGBRegressor
 
 from app.agents import balancing_agent, feature_agent, llm_tools
 
 
+def metric_resolution_details(problem_type: str, goal: str = "", override: Optional[str] = None) -> dict[str, Any]:
+    """Resolve (metric, higher_is_better, source) using word-boundary parsing (never raw substrings)."""
+    ov = (override or "").strip().lower()
+    g = (goal or "").strip().lower()
+    source = "manual" if ov else "goal"
+    text = ov or g
+
+    if problem_type == "clustering":
+        return {"metric": "silhouette", "higher_is_better": True, "source": "manual" if ov else "default"}
+
+    if problem_type == "regression":
+        explicit = re.search(r"(?:metric|optimize|use|target)\s*[:=]?\s*(r2|mae|rmse)\b", text)
+        token = explicit.group(1) if explicit else None
+        if token == "r2" or (not token and re.search(r"\br2\b|\br\^2\b", text)):
+            return {"metric": "r2", "higher_is_better": True, "source": source if text else "default"}
+        if token == "mae" or (not token and re.search(r"\bmae\b", text)):
+            return {"metric": "mae", "higher_is_better": False, "source": source if text else "default"}
+        if token == "rmse" or re.search(r"\brmse\b", text):
+            return {"metric": "rmse", "higher_is_better": False, "source": source}
+        return {"metric": "rmse", "higher_is_better": False, "source": "default"}
+
+    # classification: word-boundary checks prevent "account"->"acc" or "process"->"roc"
+    explicit = re.search(r"(?:metric|optimize|use|target)\s*[:=]?\s*(f1|roc[-_ ]?auc|auc|accuracy|acc)\b", text)
+    tok = explicit.group(1) if explicit else ""
+    if tok.startswith("roc") or tok == "auc":
+        return {"metric": "roc_auc", "higher_is_better": True, "source": source}
+    if tok in {"accuracy", "acc"}:
+        return {"metric": "accuracy", "higher_is_better": True, "source": source}
+    if tok == "f1" or re.search(r"\bf1(?:[-_ ]?(?:score|weighted|macro))?\b", text):
+        return {"metric": "f1", "higher_is_better": True, "source": source if ov or "f1" in text else "default"}
+    if re.search(r"\broc[-_ ]?auc\b|\bauc\b|\broc\b", text):
+        return {"metric": "roc_auc", "higher_is_better": True, "source": source}
+    if re.search(r"\baccuracy\b|\bacc\b", text):
+        return {"metric": "accuracy", "higher_is_better": True, "source": source}
+    return {"metric": "f1", "higher_is_better": True, "source": "default"}
+
+
 def choose_target_metric(problem_type: str, goal: str = "", override: Optional[str] = None) -> tuple[str, bool]:
     """Select (metric_name, higher_is_better) from override, goal text, or problem_type."""
-    text = (override or goal or "").lower()
-    if problem_type == "clustering":
-        return "silhouette", True
-    if problem_type == "regression":
-        if "r2" in text:
-            return "r2", True
-        if "mae" in text:
-            return "mae", False
-        return "rmse", False
-    # classification
-    if "roc" in text or "auc" in text:
-        return "roc_auc", True
-    if "accuracy" in text or "acc" in text:
-        return "accuracy", True
-    return "f1", True
+    info = metric_resolution_details(problem_type, goal, override)
+    return info["metric"], info["higher_is_better"]
 
 
 def _sklearn_scorer(metric: str, n_classes: int) -> tuple[str, bool]:
@@ -82,6 +105,7 @@ def make_estimator(
         if model_name == "HistGradientBoostingClassifier":
             return HistGradientBoostingClassifier(random_state=seed, **p)
         if model_name == "XGBClassifier":
+            from xgboost import XGBClassifier
             return XGBClassifier(
                 n_estimators=p.pop("n_estimators", 150),
                 max_depth=p.pop("max_depth", 4),
@@ -99,6 +123,7 @@ def make_estimator(
         if model_name == "HistGradientBoostingRegressor":
             return HistGradientBoostingRegressor(random_state=seed, **p)
         if model_name == "XGBRegressor":
+            from xgboost import XGBRegressor
             return XGBRegressor(
                 n_estimators=p.pop("n_estimators", 150),
                 max_depth=p.pop("max_depth", 4),
