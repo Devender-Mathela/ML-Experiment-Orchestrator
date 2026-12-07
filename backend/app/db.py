@@ -5,7 +5,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
 import pandas as pd
@@ -164,7 +164,7 @@ def _restore_artifacts_db(eng, run_id: str, artifacts_map: dict[str, str], out_d
         if k not in restored and val:
             candidate = Path(str(val))
             if not candidate.exists():
-                candidate = out_dir / candidate.name
+                candidate = out_dir / PurePosixPath(str(val).replace("\\", "/")).name
             if candidate.exists():
                 restored[k] = str(candidate)
     return restored
@@ -178,7 +178,11 @@ def save_run(state: RunState, db_url: Optional[str] = None) -> bool:
 
     view = state.to_view()
     # Store portable relative filenames in DB JSON so paths never depend on container host OS
-    view["artifacts"] = {k: Path(str(v)).name for k, v in (state.artifacts or {}).items() if v}
+    view["artifacts"] = {
+        k: PurePosixPath(str(v).replace("\\", "/")).name
+        for k, v in (state.artifacts or {}).items()
+        if v
+    }
     payload = json.dumps(view)
     now = datetime.now(timezone.utc)
     with eng.begin() as conn:

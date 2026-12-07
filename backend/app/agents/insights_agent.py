@@ -9,7 +9,6 @@ import pandas as pd
 import plotly.express as px
 from sklearn.inspection import permutation_importance
 
-from app import config
 from app.agents import llm_tools
 
 
@@ -164,9 +163,8 @@ def log_to_mlflow(
     import mlflow
 
     mlruns_dir.mkdir(parents=True, exist_ok=True)
-    pg_url = config.sqlalchemy_database_url()
-    db_uri = pg_url if pg_url else f"sqlite:///{(mlruns_dir / 'mlflow.db').resolve().as_posix()}"
-    mlflow.set_tracking_uri(db_uri)
+    # Keep MLflow tracking container-local so Windows D:/ and Linux /opt/ paths never collide in shared Postgres
+    mlflow.set_tracking_uri(f"sqlite:///{(mlruns_dir / 'mlflow.db').resolve().as_posix()}")
     exp_name = "ml_experiment_orchestrator"
     if mlflow.get_experiment_by_name(exp_name) is None:
         mlflow.create_experiment(exp_name, artifact_location=(mlruns_dir / "artifacts").resolve().as_uri())

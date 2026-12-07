@@ -1,6 +1,7 @@
 """End-to-end LangGraph StateGraph for the Pure ML Experiment Orchestrator."""
 import importlib.metadata
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -82,12 +83,33 @@ def _append_event(state: OrchestratorState, step: str, message: str, status: str
     return events
 
 
+def _run_out_dir(state: OrchestratorState) -> Path:
+    """Resolve host-native run directory, ignoring foreign OS paths from cross-host checkpoints."""
+    raw = str(state.get("out_dir") or "").strip()
+    is_foreign = bool(
+        (os.name != "nt" and ("\\" in raw or (len(raw) > 1 and raw[1] == ":")))
+        or (os.name == "nt" and raw.startswith("/"))
+    )
+    d = Path(raw) if (raw and not is_foreign) else (runner.RUNS_DIR / state["run_id"])
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def _artifact_file(state: OrchestratorState, key: str) -> Path:
     val = state["artifacts"][key]
     p = Path(str(val))
     if p.exists():
         return p
-    return runner.resolve_artifact_path(state["run_id"], val)
+    resolved = runner.resolve_artifact_path(state["run_id"], val)
+    if resolved.exists():
+        return resolved
+    out_dir = _run_out_dir(state)
+    candidate = out_dir / runner.artifact_filename(val)
+    if candidate.exists():
+        return candidate
+    if state.get("run_id"):
+        db.load_run(state["run_id"], out_dir=out_dir)
+    return candidate if candidate.exists() else resolved
 
 
 def _split_df_xy(state: OrchestratorState, artifact_key: str) -> tuple[pd.DataFrame, Optional[pd.Series]]:
@@ -112,8 +134,7 @@ def _package_versions() -> dict[str, str]:
 def validate_and_split_node(state: OrchestratorState) -> dict[str, Any]:
     """Validate uploaded CSV and immediately split into train_raw / test_raw before any fitting."""
     events = _append_event(state, "validate", "Validating CSV schema and splitting train/test")
-    out_dir = Path(state["out_dir"])
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = _run_out_dir(state)
     try:
         df = pd.read_csv(_artifact_file(state, "raw_csv"))
         target = state.get("target")
@@ -228,8 +249,7 @@ def benchmark_node(state: OrchestratorState) -> dict[str, Any]:
 
 
 def tune_node(state: OrchestratorState) -> dict[str, Any]:
-    out_dir = Path(state["out_dir"])
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = _run_out_dir(state)
     X_train, y_train = _split_df_xy(state, "train_raw")
     seed = 42 + int(state.get("retry_count", 0))
     res = tuning_agent.tune_and_select(
@@ -262,7 +282,7 @@ def tune_node(state: OrchestratorState) -> dict[str, Any]:
 
 def evaluate_node(state: OrchestratorState) -> dict[str, Any]:
     """Compute strictly OOF validation metrics & charts on train_raw (NEVER touches test_raw)."""
-    out_dir = Path(state["out_dir"])
+    out_dir = _run_out_dir(state)
     X_train, y_train = _split_df_xy(state, "train_raw")
     bundle = joblib.load(_artifact_file(state, "round_bundle"))
 
@@ -331,7 +351,7 @@ def retry_adjust_node(state: OrchestratorState) -> dict[str, Any]:
 
 def insights_node(state: OrchestratorState) -> dict[str, Any]:
     """Compute SHAP drivers and plain-English validation insights strictly on train_raw (never test_raw)."""
-    out_dir = Path(state["out_dir"])
+    out_dir = _run_out_dir(state)
     X_train_raw, y_train_raw = _split_df_xy(state, "train_raw")
     bundle = joblib.load(_artifact_file(state, "best_bundle"))
     pipe = bundle["pipeline"]
@@ -480,7 +500,7 @@ def select_model_node(state: OrchestratorState) -> dict[str, Any]:
     """Fit and OOF-evaluate a selected leaderboard entry by entry_id on train_raw (never test_raw)."""
     from sklearn.model_selection import StratifiedKFold
 
-    out_dir = Path(state["out_dir"])
+    out_dir = _run_out_dir(state)
     ptype = state.get("problem_type") or "classification"
     board = state.get("leaderboard", [])
     target_id = state.get("picked_entry_id")
@@ -546,7 +566,7 @@ def deploy_package_node(state: OrchestratorState) -> dict[str, Any]:
     """Refit locked pipeline on all train_raw, score untouched test_raw ONCE, verify parity, and package."""
     from app.agents import orchestrator
 
-    out_dir = Path(state["out_dir"])
+    out_dir = _run_out_dir(state)
     ptype = state.get("problem_type") or "classification"
     best_name = state.get("best_model_name")
     best_params = dict(state.get("best_params") or {})

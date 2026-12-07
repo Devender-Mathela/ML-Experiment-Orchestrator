@@ -144,7 +144,12 @@ def test_blocker3_postgres_url_normalization_empty_disk_recovery_and_jobs(tmp_pa
     assert "id:" in evs
 
 
-def test_blocker4_readme_and_packaged_terminology():
+def test_blocker4_readme_and_packaged_terminology(tmp_path, monkeypatch):
+    # Cross-OS Windows backslash path must resolve cleanly to local filename under RUNS_DIR
+    monkeypatch.setattr(runner, "RUNS_DIR", tmp_path / "runs")
+    resolved = runner.resolve_artifact_path("c8c353bb", r"D:\AI Engineer\ML Experiment Orchestrator\backend\runs\c8c353bb\train_raw.csv")
+    assert resolved == tmp_path / "runs" / "c8c353bb" / "train_raw.csv"
+
     readme = (Path(__file__).resolve().parents[3] / "README.md").read_text(encoding="utf-8")
     assert len(readme) > 500
     assert "Session pooler" in readme
