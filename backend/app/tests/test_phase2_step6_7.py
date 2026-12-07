@@ -9,24 +9,18 @@ from app.main import app
 from sample_data import make_messy
 
 
-def test_full_phase1_and_phase2_e2e_classification_deploy_and_predict():
+def test_full_pure_ml_e2e_classification_deploy_and_predict():
     client = TestClient(app)
     csv = make_messy(120).to_csv(index=False)
 
-    # Phase 1A: upload -> waiting_approval
     created = client.post(
         "/api/runs",
         files={"file": ("sample.csv", csv)},
         data={"target": "churn", "goal": "Predict customer churn, metric = F1"},
     ).json()
     rid = created["run_id"]
-    assert created["status"] == "waiting_approval"
+    assert created["status"] == "ready"
 
-    # Phase 1B: approve preprocessing
-    prepped = client.post(f"/api/runs/{rid}/approve", json={"apply_transforms": True, "train_baseline": False}).json()
-    assert prepped["status"] == "done"
-
-    # Phase 2A: train -> validation leaderboard -> insights -> deploy revision -> lock & package -> predict
     trained = client.post(f"/api/runs/{rid}/train", json={"n_trials": 4, "target_threshold": 0.0}).json()
     assert trained["status"] == "waiting_deploy_approval"
     assert trained["test_metrics"] == {}
@@ -41,14 +35,14 @@ def test_full_phase1_and_phase2_e2e_classification_deploy_and_predict():
     assert ins.status_code == 200
     assert "shap_importance" in ins.json()["eval_charts"]
 
-    # Predict before deploy approval must fail cleanly with 409
+    # Predict before final approval must fail cleanly with 409
     assert client.post(f"/api/runs/{rid}/predict", json={"record": {"age": 45, "income": 35000, "city": "Dehli"}}).status_code == 409
 
-    # Deploy revision loop
+    # Revision / retrain loop
     revised = client.post(f"/api/runs/{rid}/deploy-request-changes", json={"feedback": "Try 6 trials", "n_trials": 4}).json()
     assert revised["status"] == "waiting_deploy_approval"
 
-    # Lock winner -> single holdout evaluation + full_model.joblib + live raw prediction (with messy typo "Dehli" and null numeric!)
+    # Approve winner -> single holdout evaluation + full_model.joblib + live raw prediction
     deployed = client.post(f"/api/runs/{rid}/deploy-approve").json()
     assert deployed["status"] == "packaged"
     assert deployed["packaged"] is True
@@ -68,20 +62,19 @@ def test_full_phase1_and_phase2_e2e_classification_deploy_and_predict():
     assert bad_type.status_code == 422
 
 
-def test_phase2_train_rejects_unapproved_run_and_supports_regression():
+def test_train_rejects_rejected_run_and_supports_regression():
     client = TestClient(app)
-    csv = make_messy(120).to_csv(index=False)
+    bad = client.post("/api/runs", files={"file": ("empty.csv", b"")}, data={"goal": "bad"}).json()
+    assert client.post(f"/api/runs/{bad['run_id']}/train", json={}).status_code == 409
 
+    csv = make_messy(120).to_csv(index=False)
     created = client.post(
         "/api/runs",
         files={"file": ("reg.csv", csv)},
         data={"target": "income", "goal": "Regression model, metric = RMSE"},
     ).json()
     rid = created["run_id"]
-    # Cannot train before Phase 1B preprocessing finishes
-    assert client.post(f"/api/runs/{rid}/train", json={}).status_code == 409
 
-    client.post(f"/api/runs/{rid}/approve", json={"apply_transforms": True, "train_baseline": False})
     trained = client.post(f"/api/runs/{rid}/train", json={"n_trials": 4}).json()
     assert trained["status"] == "waiting_deploy_approval"
     assert trained["target_metric"] == "rmse"

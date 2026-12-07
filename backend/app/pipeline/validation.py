@@ -117,69 +117,13 @@ def validate_before(df: pd.DataFrame, target: str | None = None, goal: str = "")
     return ptype
 
 
-def validate_after(
-    df: pd.DataFrame,
-    target: str | None,
-    city_col: str | None = None,
-    cities: list[str] | None = None,
-    allow_duplicates: bool = False,
-) -> None:
-    """Raise if cleaned data has null targets or invalid canonical/duplicate states."""
-    columns = {}
-    if target:
-        columns[target] = pa.Column(nullable=False)
-    if city_col and cities:
-        columns[city_col] = pa.Column(checks=pa.Check.isin(cities), nullable=True)
-    checks = [] if allow_duplicates else [pa.Check(lambda d: not d.duplicated().any(), error="duplicates remain")]
-    try:
-        pa.DataFrameSchema(columns, checks=checks).validate(df)
-    except (SchemaError, SchemaErrors) as exc:
-        raise ValueError(f"Post-cleaning validation failed: {exc.failure_cases if hasattr(exc, 'failure_cases') else exc}") from exc
-
-
-def validate_transformed(X_train: pd.DataFrame, X_test: pd.DataFrame) -> dict:
-    """Validate final train/test feature matrices with Pandera: non-empty, matching columns, 0 NaNs, finite."""
-    if X_train.empty or X_test.empty:
-        raise ValueError("Transformed train/test dataset cannot be empty.")
-    if list(X_train.columns) != list(X_test.columns):
-        raise ValueError("Train and test feature columns do not match.")
-
-    schema = pa.DataFrameSchema(
-        {
-            col: pa.Column(
-                nullable=False,
-                checks=pa.Check(lambda s: s.map(pd.api.types.is_number).all() and (s.abs() < float("inf")).all(),
-                                error=f"non-finite values in '{col}'"),
-            )
-            for col in X_train.columns
-        },
-        checks=pa.Check(lambda d: not d.isna().any().any(), error="NaN values remain after preprocessing"),
-    )
-    try:
-        schema.validate(X_train)
-        schema.validate(X_test)
-    except (SchemaError, SchemaErrors) as exc:
-        raise ValueError("Transformed features still contain NaN or non-finite values.") from exc
-    return {
-        "passed": True,
-        "train_rows": int(len(X_train)),
-        "test_rows": int(len(X_test)),
-        "feature_count": int(X_train.shape[1]),
-        "feature_names": list(X_train.columns),
-        "null_count": 0,
-    }
-
-
 def validate_training_ready(state) -> str:
-    """Ensure Phase 1B completed and split-safe datasets/pipeline exist before Phase 2 training."""
-    if not state.post_validation.get("passed"):
-        raise ValueError("Phase 1B post-validation has not passed yet")
+    """Ensure split datasets exist before model training."""
     if state.problem_type not in {"classification", "regression", "clustering"}:
         raise ValueError(f"unsupported problem_type '{state.problem_type}'")
 
-    required = ["train_raw", "test_raw", "X_train_ready", "X_test_ready", "prep_pipeline"]
-    for key in required:
+    for key in ("train_raw", "test_raw"):
         path = state.artifacts.get(key)
         if not path or not Path(path).exists():
-            raise ValueError(f"missing Phase 1B artifact: {key}")
+            raise ValueError(f"missing split dataset artifact: {key}")
     return state.problem_type

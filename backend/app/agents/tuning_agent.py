@@ -33,7 +33,7 @@ def _suggest_params(trial: Any, model_name: str) -> dict[str, Any]:
 
 
 def _pick_binary_threshold(est_pipe, X_train: pd.DataFrame, y_arr: np.ndarray, cv, metric: str) -> float:
-    """Tune binary cutoff strictly on OOF CV train probabilities (0.5 default for ROC-AUC)."""
+    """Tune binary probability cutoff strictly on OOF CV train probabilities (0.5 default for ROC-AUC)."""
     if metric == "roc_auc":
         return 0.5
     inner_model = est_pipe.named_steps["model"] if hasattr(est_pipe, "named_steps") and "model" in est_pipe.named_steps else est_pipe
@@ -55,15 +55,13 @@ def tune_and_select(
     problem_type: str,
     target_metric: str,
     benchmark_board: list[dict[str, Any]],
-    balance_strategy: str = "none",
     n_trials: int = 12,
     top_k: int = 2,
     cv_folds: int = 5,
     seed: int = 42,
-    cleaning_plan: Optional[dict[str, Any]] = None,
     cv_seed: int = 42,
 ) -> dict[str, Any]:
-    """Tune top CV models with Optuna on X_train only (fold-local prep) and fit winner."""
+    """Tune top CV models with Optuna on X_train only (fold-local prep) and fit winner on train."""
     import optuna
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
@@ -82,11 +80,9 @@ def tune_and_select(
             fold_scores: list[float] = []
             for tr_idx, va_idx in kf.split(X_train):
                 X_tr_f, X_va_f = X_train.iloc[tr_idx], X_train.iloc[va_idx]
-                pipe = model_agent.build_fold_pipeline(
-                    "KMeans_k3", "clustering", params={"n_clusters": k}, seed=seed, cleaning_plan=cleaning_plan
-                )
+                pipe = model_agent.build_fold_pipeline("KMeans_k3", "clustering", params={"n_clusters": k}, seed=seed)
                 pipe.fit(X_tr_f)
-                X_va_t = pipe.named_steps["prep"].transform(X_va_f) if hasattr(pipe, "named_steps") else X_va_f
+                X_va_t = pipe.named_steps["prep"].transform(X_va_f)
                 labels = pipe.predict(X_va_f)
                 if len(set(labels)) >= 2 and len(X_va_t) > len(set(labels)):
                     fold_scores.append(float(silhouette_score(X_va_t, labels)))
@@ -108,9 +104,7 @@ def tune_and_select(
         leaderboard = sorted(benchmark_board + tuned_entries, key=lambda r: r["cv_score"], reverse=True)
         predictable = [r for r in leaderboard if not r.get("benchmark_only") and r["model_name"].startswith("KMeans")]
         winner = predictable[0] if predictable else leaderboard[0]
-        best_pipe = model_agent.build_fold_pipeline(
-            winner["model_name"], "clustering", params=winner["params"], seed=seed, cleaning_plan=cleaning_plan
-        )
+        best_pipe = model_agent.build_fold_pipeline(winner["model_name"], "clustering", params=winner["params"], seed=seed)
         best_pipe.fit(X_train)
         return {
             "leaderboard": leaderboard,
@@ -134,13 +128,11 @@ def tune_and_select(
             raise ValueError(f"Smallest training class has only {min_class} sample(s); need >= 2 for StratifiedKFold CV.")
         n_splits = min(cv_folds, max(2, min_class))
         cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
-        spw = model_agent._xgb_scale_pos_weight(y_arr, balance_strategy)
     else:
         y_arr, le = y_train.to_numpy(), None
         n_classes = 0
         n_splits = min(cv_folds, max(2, len(X_train) // 5))
         cv = KFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
-        spw = 1.0
 
     scorer, negate = model_agent._sklearn_scorer(target_metric, n_classes)
     to_tune: list[str] = []
@@ -150,17 +142,13 @@ def tune_and_select(
         if len(to_tune) >= top_k:
             break
 
-    smote_k = model_agent.fold_smote_k(y_arr, n_splits) if problem_type == "classification" else 5
     trials_each = max(2, min(16, n_trials // max(len(to_tune), 1)))
     for idx, name in enumerate(to_tune):
         study = optuna.create_study(direction=direction, sampler=optuna.samplers.TPESampler(seed=seed))
 
         def objective(trial, m_name: str = name) -> float:
             params = _suggest_params(trial, m_name)
-            pipe = model_agent.build_fold_pipeline(
-                m_name, problem_type, balance_strategy=balance_strategy, params=params,
-                seed=seed, cleaning_plan=cleaning_plan, scale_pos_weight=spw, smote_k=smote_k,
-            )
+            pipe = model_agent.build_fold_pipeline(m_name, problem_type, params=params, seed=seed)
             score = float(cross_val_score(pipe, X_train, y_arr, cv=cv, scoring=scorer).mean())
             return -score if negate else score
 
@@ -179,10 +167,7 @@ def tune_and_select(
     leaderboard = sorted(benchmark_board + tuned_entries, key=lambda r: r["cv_score"], reverse=higher_is_better)
     selectable = [r for r in leaderboard if not r.get("benchmark_only")]
     winner = selectable[0] if selectable else leaderboard[0]
-    best_pipe = model_agent.build_fold_pipeline(
-        winner["model_name"], problem_type, balance_strategy=balance_strategy,
-        params=winner["params"], seed=seed, cleaning_plan=cleaning_plan, scale_pos_weight=spw, smote_k=smote_k,
-    )
+    best_pipe = model_agent.build_fold_pipeline(winner["model_name"], problem_type, params=winner["params"], seed=seed)
 
     threshold = _pick_binary_threshold(best_pipe, X_train, y_arr, cv, target_metric) if (
         problem_type == "classification" and n_classes == 2

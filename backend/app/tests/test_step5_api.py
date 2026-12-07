@@ -7,11 +7,10 @@ from app.main import app
 from sample_data import make_messy
 
 
-def test_phase1a_api_eda_events_revision_and_approval_gate():
+def test_api_upload_split_train_and_events():
     client = TestClient(app)
     csv = make_messy(120).to_csv(index=False)
 
-    # 1. Create run with goal
     res = client.post(
         "/api/runs",
         files={"file": ("messy.csv", csv)},
@@ -20,39 +19,17 @@ def test_phase1a_api_eda_events_revision_and_approval_gate():
     assert res.status_code == 200
     data = res.json()
     run_id = data["run_id"]
-    assert data["status"] == "waiting_approval"
+    assert data["status"] == "ready"
     assert data["problem_type"] == "classification"
-    assert 0 <= data["quality_report"]["score"] <= 100
-    assert "city" in data["canonical_lists"]
-
-    # 2. Check EDA, profile HTML, and SSE events endpoints
-    eda = client.get(f"/api/runs/{run_id}/eda")
-    assert eda.status_code == 200
-    assert "missingness" in eda.json()["charts"]
-
-    prof = client.get(f"/api/runs/{run_id}/profile")
-    assert prof.status_code == 200
-    assert "<html" in prof.text.lower()
+    assert data["split_info"]["train_rows"] > 0
 
     ev = client.get(f"/api/runs/{run_id}/events")
     assert ev.status_code == 200
-    assert "checkpoint" in ev.text
+    assert "validate" in ev.text
 
-    # 3. Request changes (loops back to Cleaning Agent)
-    rev = client.post(
-        f"/api/runs/{run_id}/request-changes",
-        json={"feedback": "Use MAD for outliers and SMOTE for balancing"},
-    ).json()
-    assert rev["status"] == "waiting_approval"
-    assert rev["cleaning_plan"]["outliers"]["method"] == "mad"
-    assert rev["cleaning_plan"]["balancing"]["strategy"] == "smote"
-
-    # 4. Approve checkpoint without applying Phase 1B transforms yet
-    approved = client.post(
-        f"/api/runs/{run_id}/approve",
-        json={"apply_transforms": False, "canonical_lists": {"city": ["delhi", "mumbai", "pune"]}},
-    ).json()
-    assert approved["status"] == "approved"
+    trained = client.post(f"/api/runs/{run_id}/train", json={"n_trials": 4}).json()
+    assert trained["status"] == "waiting_deploy_approval"
+    assert len(trained["leaderboard"]) >= 4
 
 
 def test_api_rejects_empty_csv_and_supports_clustering():
@@ -68,5 +45,5 @@ def test_api_rejects_empty_csv_and_supports_clustering():
         files={"file": ("clust.csv", csv)},
         data={"goal": "Find customer groups"},
     ).json()
-    assert clust["status"] == "waiting_approval"
+    assert clust["status"] == "ready"
     assert clust["problem_type"] == "clustering"

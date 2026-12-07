@@ -1,4 +1,4 @@
-"""Orchestrator (Supervisor) Agent backed by a single end-to-end LangGraph StateGraph + Postgres."""
+"""Pure ML Orchestrator backed by LangGraph StateGraph + Postgres checkpoints."""
 from pathlib import Path
 from typing import Any, Optional
 
@@ -8,49 +8,34 @@ from langgraph.types import Command
 
 from app import db
 from app.agents import graph as lg
-from app.pipeline import cleaning
+from app.pipeline import validation
 from app.state import RunState
 
 _SYNC_FIELDS = (
-    "problem_type", "status", "error", "quality_report", "eda_charts",
-    "cleaning_plan", "canonical_lists", "revision_notes", "reasoning", "web_research",
-    "clean_diff", "split_info", "post_validation", "artifacts", "metrics",
-    "model_plan", "target_metric", "target_threshold", "leaderboard",
-    "best_model_name", "best_params", "val_metrics", "val_charts",
-    "test_metrics", "holdout_evaluated", "evaluation_mode", "retry_count",
-    "shap_summary", "insights_report", "eval_charts", "mlflow_run_id",
-    "deploy_approved", "packaged", "events",
+    "problem_type", "status", "error", "split_info", "revision_notes",
+    "reasoning", "web_research", "artifacts", "model_plan",
+    "target_metric", "target_threshold", "leaderboard", "best_model_name",
+    "best_params", "val_metrics", "val_charts", "test_metrics",
+    "holdout_evaluated", "evaluation_mode", "retry_count", "shap_summary",
+    "insights_report", "eval_charts", "mlflow_run_id", "deploy_approved",
+    "packaged", "events",
 )
 
 
-def _sync_legacy_plan(state: RunState) -> None:
-    """Populate `state.plan` with metric info, available models, and backwards-compatible Phase 1 fields."""
+def _sync_plan_metadata(state: RunState) -> None:
+    """Populate `state.plan` with metric info, split summary, and available candidate models."""
     from app.agents import model_agent
 
-    city_col = cleaning.find_text_column(state.df, state.target) if state.df is not None else None
-    suggested = state.canonical_lists.get(city_col, []) if city_col else []
     ptype = state.problem_type or "classification"
     cands = [
-        {"name": m, **model_agent.MODEL_CAPABILITIES.get(m, {"family": "other", "supports_class_weight": False, "benchmark_only": False})}
+        {"name": m, **model_agent.MODEL_CAPABILITIES.get(m, {"family": "other", "benchmark_only": False})}
         for m in model_agent.candidate_names(ptype)
     ]
     state.plan = {
         "problem_type": state.problem_type,
-        "profile": state.quality_report.get("profile", {}),
-        "quality_score": state.quality_report.get("score"),
-        "city_column": city_col,
-        "suggested_cities": suggested,
-        "cleaning_plan": state.cleaning_plan,
+        "split_info": state.split_info,
         "suggested_metric": model_agent.metric_resolution_details(ptype, state.goal),
         "available_models": cands,
-        "steps_after_approval": [
-            "strip + lowercase text",
-            "rapidfuzz canonical map",
-            "optional drop duplicates",
-            "split raw train/test safely",
-            "fold-local pipeline: winsorizer, iterative imputer, encoder, balancing",
-            "pandera validation (after)",
-        ],
     }
 
 
@@ -59,7 +44,7 @@ def _apply_graph_output(state: RunState, result: dict[str, Any]) -> RunState:
         if key in result and result[key] is not None:
             setattr(state, key, result[key])
     state.log = [f"[{e['step']}] {e['message']}" for e in state.events]
-    _sync_legacy_plan(state)
+    _sync_plan_metadata(state)
     db.save_run(state)
     return state
 
@@ -68,8 +53,16 @@ def _thread_cfg(state: RunState) -> dict[str, Any]:
     return {"configurable": {"thread_id": state.run_id}}
 
 
-def run_phase1a(state: RunState, out_dir: Path, run_profile: bool = True) -> RunState:
-    """Start the unified LangGraph flow and pause at the pre-transform approval checkpoint."""
+def create_and_split(
+    state: RunState,
+    out_dir: Path,
+    auto_train: bool = False,
+    target_metric: Optional[str] = None,
+    target_threshold: Optional[float] = None,
+    n_trials: int = 12,
+    selected_models: Optional[list[str]] = None,
+) -> RunState:
+    """Validate uploaded CSV, split raw train/test first, and pause ready for training (or auto-train)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_path = out_dir / "raw.csv"
     if state.df is not None:
@@ -81,7 +74,11 @@ def run_phase1a(state: RunState, out_dir: Path, run_profile: bool = True) -> Run
         "out_dir": str(out_dir),
         "target": state.target,
         "goal": state.goal,
-        "run_profile": run_profile,
+        "auto_train": auto_train,
+        "target_metric": target_metric,
+        "target_threshold": target_threshold,
+        "n_trials": n_trials,
+        "selected_models": list(selected_models or []),
         "artifacts": dict(state.artifacts),
         "revision_notes": list(state.revision_notes),
         "events": list(state.events),
@@ -92,76 +89,7 @@ def run_phase1a(state: RunState, out_dir: Path, run_profile: bool = True) -> Run
     return _apply_graph_output(state, res)
 
 
-def revise_phase1a(
-    state: RunState,
-    feedback: str = "",
-    canonical_overrides: dict[str, list[str]] | None = None,
-    typed_overrides: dict[str, Any] | None = None,
-) -> RunState:
-    """Resume pre_transform_checkpoint with action='revise' to loop back to Data Cleaning Agent."""
-    if state.status not in {"waiting_approval", "changes_requested"}:
-        raise ValueError(f"cannot request changes while status is '{state.status}'")
-
-    with db.open_checkpointer() as cp:
-        compiled = lg.build_orchestrator_graph(cp)
-        res = compiled.invoke(
-            Command(resume={
-                "action": "revise",
-                "feedback": feedback,
-                "canonical_lists": canonical_overrides,
-                "typed_overrides": typed_overrides or {},
-            }),
-            config=_thread_cfg(state),
-        )
-    return _apply_graph_output(state, res)
-
-
-def approve_plan_only(state: RunState, canonical_lists: dict[str, list[str]] | None = None) -> RunState:
-    """Resume pre_transform_checkpoint with apply_transforms=False (Phase 1A gate only)."""
-    if state.status != "waiting_approval":
-        raise ValueError(f"run is '{state.status}', not waiting for approval")
-
-    with db.open_checkpointer() as cp:
-        compiled = lg.build_orchestrator_graph(cp)
-        res = compiled.invoke(
-            Command(resume={"action": "approve", "apply_transforms": False, "canonical_lists": canonical_lists}),
-            config=_thread_cfg(state),
-        )
-    return _apply_graph_output(state, res)
-
-
-def run_phase1b(
-    state: RunState,
-    out_dir: Path,
-    train_baseline: bool = False,
-    auto_train: bool = False,
-    canonical_lists: dict[str, list[str]] | None = None,
-    target_metric: Optional[str] = None,
-    target_threshold: Optional[float] = None,
-    n_trials: Optional[int] = None,
-    selected_models: Optional[list[str]] = None,
-) -> RunState:
-    """Resume pre_transform_checkpoint to execute Phase 1B (and optionally auto-continue into Phase 2)."""
-    with db.open_checkpointer() as cp:
-        compiled = lg.build_orchestrator_graph(cp)
-        res = compiled.invoke(
-            Command(resume={
-                "action": "approve",
-                "apply_transforms": True,
-                "train_baseline": train_baseline,
-                "auto_train": auto_train,
-                "canonical_lists": canonical_lists or state.canonical_lists,
-                "target_metric": target_metric,
-                "target_threshold": target_threshold,
-                "n_trials": n_trials,
-                "selected_models": selected_models,
-            }),
-            config=_thread_cfg(state),
-        )
-    return _apply_graph_output(state, res)
-
-
-def run_phase2(
+def start_training(
     state: RunState,
     out_dir: Path,
     target_metric: Optional[str] = None,
@@ -169,9 +97,10 @@ def run_phase2(
     n_trials: int = 12,
     selected_models: Optional[list[str]] = None,
 ) -> RunState:
-    """Resume training_handoff_gate in LangGraph to run Phase 2A (validation) through deploy_checkpoint."""
-    from app.pipeline import validation
+    """Resume train_ready_gate to benchmark, Optuna-tune, OOF-evaluate, and pause for approval."""
     validation.validate_training_ready(state)
+    if state.status != "ready":
+        raise ValueError(f"cannot start training while status is '{state.status}'")
 
     with db.open_checkpointer() as cp:
         compiled = lg.build_orchestrator_graph(cp)
@@ -188,7 +117,7 @@ def run_phase2(
 
 
 def _reenter_from_packaged(compiled, state: RunState, resume_payload: dict[str, Any]) -> dict[str, Any]:
-    """Re-enter the finished graph at deploy_checkpoint as an exploratory rerun after holdout lock."""
+    """Re-enter a finished graph at deploy_checkpoint as an exploratory rerun after holdout lock."""
     from app.agents import model_agent
 
     cfg = _thread_cfg(state)
@@ -205,7 +134,6 @@ def _reenter_from_packaged(compiled, state: RunState, resume_payload: dict[str, 
         current_metric=state.target_metric,
         current_threshold=state.target_threshold,
         current_n_trials=int(cur_vals.get("n_trials") or 12),
-        current_balance=cur_vals.get("cur_balance", "none"),
         leaderboard=state.leaderboard,
         selected_models=cur_vals.get("selected_models") or None,
     )
@@ -238,7 +166,6 @@ def _reenter_from_packaged(compiled, state: RunState, resume_payload: dict[str, 
             "n_trials": int(parsed.get("n_trials") or resume_payload.get("n_trials") or cur_vals.get("n_trials") or 16),
             "top_k_override": parsed.get("top_k") or cur_vals.get("top_k_override"),
             "selected_models": resume_payload.get("selected_models") or parsed.get("selected_models") or cur_vals.get("selected_models") or [],
-            "balance_override": parsed.get("balance_strategy") or cur_vals.get("balance_override"),
             "evaluation_mode": "exploratory",
             "holdout_evaluated": True,
         }
@@ -255,9 +182,9 @@ def revise_phase2(
     n_trials: int = 16,
     selected_models: Optional[list[str]] = None,
 ) -> RunState:
-    """Resume deploy_checkpoint with action='revise' to retrain or switch candidate via LLM tool routing."""
-    if state.status not in {"waiting_deploy_approval", "packaged", "deployed"}:
-        raise ValueError(f"cannot revise Phase 2 while status is '{state.status}'")
+    """Resume deploy_checkpoint with action='revise' to retrain or switch candidate."""
+    if state.status not in {"waiting_deploy_approval", "packaged"}:
+        raise ValueError(f"cannot revise training while status is '{state.status}'")
 
     payload = {
         "action": "revise",
@@ -269,20 +196,16 @@ def revise_phase2(
     }
     with db.open_checkpointer() as cp:
         compiled = lg.build_orchestrator_graph(cp)
-        if state.status in {"packaged", "deployed"}:
+        if state.status == "packaged":
             res = _reenter_from_packaged(compiled, state, payload)
         else:
             res = compiled.invoke(Command(resume=payload), config=_thread_cfg(state))
     return _apply_graph_output(state, res)
 
 
-def select_model(
-    state: RunState,
-    out_dir: Path,
-    entry_id: str,
-) -> RunState:
+def select_model(state: RunState, out_dir: Path, entry_id: str) -> RunState:
     """Manually pick a model from the leaderboard by entry_id before final holdout evaluation & packaging."""
-    if state.status not in {"waiting_deploy_approval", "packaged", "deployed"}:
+    if state.status not in {"waiting_deploy_approval", "packaged"}:
         raise ValueError(f"cannot select leaderboard model while status is '{state.status}'")
 
     board = state.leaderboard or []
@@ -300,7 +223,7 @@ def select_model(
     }
     with db.open_checkpointer() as cp:
         compiled = lg.build_orchestrator_graph(cp)
-        if state.status in {"packaged", "deployed"}:
+        if state.status == "packaged":
             res = _reenter_from_packaged(compiled, state, payload)
         else:
             res = compiled.invoke(Command(resume=payload), config=_thread_cfg(state))
@@ -308,7 +231,7 @@ def select_model(
 
 
 def approve_deploy(state: RunState, out_dir: Path) -> RunState:
-    """Human final lock: evaluates untouched holdout X_test once and packages full_model.joblib."""
+    """Human final lock: evaluates untouched holdout test_raw ONCE and packages full_model.joblib."""
     if state.status != "waiting_deploy_approval":
         raise ValueError(f"run is '{state.status}', not waiting for packaging approval")
 
@@ -337,7 +260,7 @@ def _infer_bundle_columns(full_bundle: dict[str, Any]) -> tuple[list[str], list[
 
 
 def predict_record(full_bundle: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
-    """Run raw-row inference safely across missing/null numeric & categorical fields."""
+    """Run raw-row inference through the packaged ColumnTransformer + model."""
     if not isinstance(record, dict) or not record:
         raise ValueError("Prediction payload 'record' must be a non-empty JSON object.")
 
@@ -360,19 +283,13 @@ def predict_record(full_bundle: dict[str, Any], record: dict[str, Any]) -> dict[
                     raise ValueError(f"Field '{col}' must be a finite number.")
                 row_dict[col] = num_v
         else:
-            row_dict[col] = val
+            row_dict[col] = np.nan if (val is None or (isinstance(val, str) and not val.strip())) else str(val)
 
     row = pd.DataFrame([row_dict])
     for col in num_cols:
         row[col] = pd.to_numeric(row[col], errors="coerce").astype(float)
-
-    canonical_lists = full_bundle.get("canonical_lists", {})
     for col in (cat_cols or [c for c in row.columns if c not in num_cols]):
-        if col in canonical_lists:
-            cleaned = cleaning.map_to_canonical(row[col], canonical_lists[col])
-        else:
-            cleaned = cleaning.basic_clean(row[col])
-        row[col] = cleaned.astype(object).where(cleaned.notna(), np.nan)
+        row[col] = row[col].astype(object).where(row[col].notna(), np.nan)
 
     prep = full_bundle.get("prep_pipeline")
     if prep is None:

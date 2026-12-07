@@ -58,33 +58,13 @@ def should_retry(
 
 def next_retry_config(
     retry_count: int,
-    problem_type: str,
-    balance_strategy: str,
     n_trials: int,
-    locked_no_smote: bool = False,
 ) -> dict[str, Any]:
-    """Bounded adaptive search adjustments driven strictly by validation performance and human locks."""
+    """Bounded adaptive search adjustments driven strictly by validation performance."""
     bounded = lambda t: min(32, max(t, 12))
-    if retry_count == 0:
-        return {
-            "n_trials": bounded(n_trials + 6),
-            "top_k": 3,
-            "balance_strategy": balance_strategy,
-        }
-    if retry_count == 1 and problem_type == "classification":
-        if locked_no_smote:
-            alt_balance = "class_weight" if balance_strategy == "none" else balance_strategy
-        else:
-            alt_balance = "smote" if balance_strategy != "smote" else "class_weight"
-        return {
-            "n_trials": bounded(n_trials + 8),
-            "top_k": 3,
-            "balance_strategy": alt_balance,
-        }
     return {
-        "n_trials": bounded(n_trials + 12),
-        "top_k": 4,
-        "balance_strategy": balance_strategy,
+        "n_trials": bounded(n_trials + 6 * (retry_count + 1)),
+        "top_k": 3 if retry_count < 2 else 4,
     }
 
 
@@ -295,25 +275,23 @@ def run_eval_and_retry_loop(
     problem_type: str,
     target_metric: str,
     target_threshold: Optional[float],
-    balance_strategy: str = "none",
     n_trials: int = 12,
     seed: int = 42,
-    cleaning_plan: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Run benchmark -> Optuna tune -> OOF validation eval (never touching X_test), retrying up to MAX_RETRIES."""
     _, higher_is_better = model_agent.choose_target_metric(problem_type, override=target_metric)
-    cur_balance, cur_trials, top_k = balance_strategy, n_trials, 2
+    cur_trials, top_k = n_trials, 2
     best_result: Optional[dict[str, Any]] = None
 
     for round_idx in range(MAX_RETRIES + 1):
         bench_board, _ = model_agent.benchmark_models(
             X_train, y_train, problem_type, target_metric,
-            balance_strategy=cur_balance, seed=seed + round_idx, cleaning_plan=cleaning_plan, cv_seed=seed,
+            seed=seed + round_idx, cv_seed=seed,
         )
         tuned = tuning_agent.tune_and_select(
             X_train, y_train, problem_type, target_metric, bench_board,
-            balance_strategy=cur_balance, n_trials=cur_trials, top_k=top_k,
-            seed=seed + round_idx, cleaning_plan=cleaning_plan, cv_seed=seed,
+            n_trials=cur_trials, top_k=top_k,
+            seed=seed + round_idx, cv_seed=seed,
         )
         val_metrics, eval_charts = evaluate_oof_validation(
             tuned["best_pipeline"], X_train, y_train, problem_type,
@@ -340,7 +318,7 @@ def run_eval_and_retry_loop(
             best_result["retry_count"] = round_idx
             break
 
-        cfg = next_retry_config(round_idx, problem_type, cur_balance, cur_trials)
-        cur_balance, cur_trials, top_k = cfg["balance_strategy"], cfg["n_trials"], cfg["top_k"]
+        cfg = next_retry_config(round_idx, cur_trials)
+        cur_trials, top_k = cfg["n_trials"], cfg["top_k"]
 
     return best_result

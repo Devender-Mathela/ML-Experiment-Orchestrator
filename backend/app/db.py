@@ -212,9 +212,8 @@ def load_run(run_id: str, db_url: Optional[str] = None, out_dir: Optional[Path] 
     data = json.loads(row[0])
     state = RunState(run_id=data["run_id"], target=data.get("target"), goal=data.get("goal", ""))
     for field_name in (
-        "problem_type", "status", "plan", "quality_report", "cleaning_plan",
-        "canonical_lists", "revision_notes", "clean_diff", "split_info",
-        "post_validation", "model_plan", "target_metric", "target_threshold",
+        "problem_type", "status", "plan", "revision_notes", "split_info",
+        "model_plan", "target_metric", "target_threshold",
         "leaderboard", "best_model_name", "best_params", "val_metrics",
         "test_metrics", "holdout_evaluated", "evaluation_mode", "retry_count",
         "shap_summary", "insights_report", "val_charts", "eval_charts",

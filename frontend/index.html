@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ML Experiment Orchestrator — Phase 1A (Pre-Transform Review)</title>
+  <title>ML Experiment Orchestrator</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
   <script src="config.js" defer></script>
@@ -13,14 +13,15 @@
   <header class="topbar">
     <div>
       <h1>ML Experiment Orchestrator</h1>
-      <p class="subtitle">Phase 1A: Validation, Profiling, Full EDA &amp; Human-in-the-Loop Pre-Transform Approval</p>
+      <p class="subtitle">Upload CSV &rarr; Train/Test Split &rarr; Fold-Local Prep &amp; CV Tuning &rarr; Approve Winner &rarr; Score Holdout Once &amp; Package</p>
     </div>
     <span id="status-badge" class="badge badge-idle">Idle</span>
   </header>
 
   <main class="container">
     <div id="server-status-banner" class="banner hidden"></div>
-    <!-- 1. Upload & Goal -->
+
+    <!-- 1. Upload & Split -->
     <section class="card">
       <div class="section-head">
         <h2>1. Upload Dataset &amp; Goal</h2>
@@ -45,136 +46,36 @@
           <input id="goal-input" type="text" placeholder="e.g. Predict customer churn, metric = F1" />
         </label>
         <div class="actions-end">
-          <button id="start-btn" type="submit" class="btn btn-primary">Analyze &amp; Build Plan</button>
+          <button id="start-btn" type="submit" class="btn btn-primary">Upload &amp; Split Dataset</button>
         </div>
       </form>
       <div id="error-banner" class="banner banner-error hidden"></div>
       <div id="approved-banner" class="banner banner-success hidden"></div>
     </section>
 
-    <!-- 2. Stepper & Live Events -->
+    <!-- 2. Pipeline Progress -->
     <section id="pipeline-section" class="card hidden">
-      <h2>2. Agent Progress</h2>
+      <h2>2. Orchestrator Progress</h2>
       <ol id="stepper" class="stepper">
-        <li data-step="validate">Validate</li>
-        <li data-step="quality">Profile &amp; Quality</li>
-        <li data-step="eda">Full EDA</li>
-        <li data-step="cleaning_agent">Cleaning Agent</li>
-        <li data-step="checkpoint">Human Checkpoint</li>
+        <li data-step="validate">Validate &amp; Split</li>
+        <li data-step="train_plan">Benchmark &amp; Tune</li>
+        <li data-step="model_eval">CV Validation</li>
+        <li data-step="insights">SHAP &amp; Insights</li>
+        <li data-step="deploy_checkpoint">Human Approval</li>
+        <li data-step="packaged">Packaged</li>
       </ol>
       <ul id="events-log" class="events-log"></ul>
     </section>
 
-    <!-- 3. Quality Score & Report -->
-    <section id="quality-section" class="card hidden">
-      <div class="section-head">
-        <h2>3. Data Quality Score &amp; Diagnostics</h2>
-        <span id="problem-pill" class="pill"></span>
-      </div>
-      <div class="quality-grid">
-        <div class="score-box">
-          <div id="quality-score" class="score-num">--</div>
-          <div id="quality-grade" class="score-grade">--</div>
-        </div>
-        <div class="stats-grid" id="quality-stats"></div>
-      </div>
-      <ul id="quality-warnings" class="warnings-list"></ul>
-    </section>
-
-    <!-- 4. Full EDA & Profile Viewer -->
-    <section id="eda-section" class="card hidden">
-      <div class="section-head">
-        <h2>4. Full Exploratory Data Analysis (EDA)</h2>
-        <div class="tab-bar" id="eda-tabs"></div>
-      </div>
-      <div id="plotly-chart" class="chart-box"></div>
-      <div id="tables-view" class="hidden"></div>
-      <div id="profile-view" class="hidden">
-        <iframe id="profile-frame" title="ydata-profiling report" class="profile-frame"></iframe>
-      </div>
-    </section>
-
-    <!-- 5. Human-in-the-Loop Pre-Transform Checkpoint -->
-    <section id="hitl-section" class="card card-accent hidden">
-      <h2>5. Human Checkpoint: Pre-Transform Plan Review</h2>
-      <p class="hint">Review the Data Cleaning Agent's plan and edit canonical text lists before any transforms or train/test split run.</p>
-
-      <div id="plan-summary" class="plan-grid"></div>
-      <div id="plan-diff-box" class="banner hidden"></div>
-
-      <div id="canonical-editors" class="canonical-section"></div>
-
-      <div class="hitl-controls">
-        <div class="upload-grid" style="margin-bottom: 10px;">
-          <label class="field">
-            <span>Outlier Override <small>(optional)</small></span>
-            <select id="revise-outlier">
-              <option value="">Keep / From Feedback</option>
-              <option value="iqr">IQR Winsorizer</option>
-              <option value="mad">MAD Winsorizer</option>
-              <option value="none">None (Skip Capping)</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Balancing Override <small>(optional)</small></span>
-            <select id="revise-balance">
-              <option value="">Keep / From Feedback</option>
-              <option value="class_weight">Class Weight</option>
-              <option value="smote">SMOTE</option>
-              <option value="none">None (No Balancing / No SMOTE)</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Drop Duplicates <small>(optional)</small></span>
-            <select id="revise-dupes">
-              <option value="">Keep / From Feedback</option>
-              <option value="true">Yes (Drop Exact Duplicates)</option>
-              <option value="false">No (Keep All Rows)</option>
-            </select>
-          </label>
-        </div>
-        <label class="field field-wide">
-          <span>Feedback for Cleaning Agent <small>(optional — e.g. "no SMOTE" or "Use MAD for outliers")</small></span>
-          <textarea id="feedback-input" rows="2" placeholder="Describe changes you want the Cleaning Agent to make..."></textarea>
-        </label>
-        <div class="hitl-buttons">
-          <label class="inline-check"><input id="auto-train-check" type="checkbox" /> Auto-run Phase 2 after approval</label>
-          <button id="revise-btn" type="button" class="btn btn-secondary">Request Changes</button>
-          <button id="approve-btn" type="button" class="btn btn-approve">Approve Plan &amp; Canonical List</button>
-        </div>
-        <div id="auto-train-options" class="phase2-launch hidden" style="margin-top: 10px;">
-          <label class="field">
-            <span>Auto-Run Target Metric</span>
-            <select id="auto-train-metric">
-              <option value="">Auto from Goal</option>
-              <option value="f1">F1 (Classification)</option>
-              <option value="roc_auc">ROC-AUC (Classification)</option>
-              <option value="accuracy">Accuracy (Classification)</option>
-              <option value="rmse">RMSE (Regression)</option>
-              <option value="mae">MAE (Regression)</option>
-              <option value="r2">R2 (Regression)</option>
-              <option value="silhouette">Silhouette (Clustering)</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Auto-Run Target Score <small>(optional)</small></span>
-            <input id="auto-train-threshold" type="number" step="0.05" placeholder="e.g. 0.70" />
-          </label>
-          <div id="auto-candidate-models" class="field field-wide"></div>
-        </div>
-        <div id="hitl-status" class="banner hidden"></div>
-      </div>
-    </section>
-
-    <!-- 6. Post-Approval Cleaned Data & Training Handoff -->
+    <!-- 3. Split Summary & Training Controls -->
     <section id="handoff-section" class="card hidden">
       <div class="section-head">
-        <h2>6. Cleaned Data &amp; Training Handoff</h2>
-        <span id="post-val-badge" class="badge badge-approved">Post-Validation</span>
+        <h2>3. Split Summary &amp; Model Training</h2>
+        <span id="problem-pill" class="pill"></span>
       </div>
       <div id="handoff-summary" class="plan-grid"></div>
       <div class="download-block">
-        <strong>Ready Artifacts (Phase 2 Handoff)</strong>
+        <strong>Split Artifacts</strong>
         <div id="download-links" class="download-row"></div>
       </div>
       <div class="phase2-launch">
@@ -195,17 +96,21 @@
           <span>Target Score <small>(validation retry cutoff)</small></span>
           <input id="train-threshold" type="number" step="0.05" placeholder="e.g. 0.70" />
         </label>
+        <label class="field">
+          <span>Optuna Trials</span>
+          <input id="train-trials" type="number" min="2" max="100" value="12" />
+        </label>
         <div id="candidate-models-box" class="field field-wide"></div>
         <div class="actions-end">
-          <button id="train-btn" type="button" class="btn btn-primary">Train &amp; Tune Models (Phase 2)</button>
+          <button id="train-btn" type="button" class="btn btn-primary">Train &amp; Tune Models</button>
         </div>
       </div>
     </section>
 
-    <!-- 7. Phase 2 Leaderboard -->
+    <!-- 4. Leaderboard & Validation vs Holdout Evaluation -->
     <section id="leaderboard-section" class="card hidden">
       <div class="section-head">
-        <h2>7. Model Leaderboard &amp; Validation vs Holdout Evaluation</h2>
+        <h2>4. Hyperparameter Leaderboard &amp; Evaluation</h2>
         <span id="mlflow-pill" class="pill"></span>
       </div>
       <p id="eval-scope-note" class="hint"></p>
@@ -213,28 +118,28 @@
       <div id="leaderboard-table"></div>
     </section>
 
-    <!-- 8. Evaluation Charts & SHAP Insights -->
+    <!-- 5. Evaluation Charts & SHAP Insights -->
     <section id="insights-section" class="card hidden">
       <div class="section-head">
-        <h2>8. Evaluation Charts, SHAP Drivers &amp; Insights</h2>
+        <h2>5. Evaluation Charts, SHAP Drivers &amp; Insights</h2>
         <div class="tab-bar" id="eval-tabs"></div>
       </div>
       <div id="eval-chart" class="chart-box"></div>
       <pre id="insights-report" class="insights-box"></pre>
     </section>
 
-    <!-- 9. Final Human Lock & Local Model Packaging -->
+    <!-- 6. Model Approve Checkpoint & Local Packaging -->
     <section id="deploy-section" class="card card-accent hidden">
-      <h2>9. Final Human Lock: Holdout Test &amp; Local Model Packaging</h2>
-      <p class="hint">Review validation scores, select or retrain any candidate, then lock the winner to evaluate the untouched holdout test set once and package prep_pipeline + model into full_model.joblib for local inference.</p>
+      <h2>6. Model Approval Checkpoint: Score Holdout Once &amp; Package</h2>
+      <p class="hint">Review CV leaderboard and SHAP insights, pick any candidate by row or retrain, then approve once to score the untouched holdout test set and package <code>full_model.joblib</code>.</p>
       <div class="hitl-controls">
         <label class="field field-wide">
           <span>Feedback for Retraining or Switching Model <small>(optional)</small></span>
-          <textarea id="deploy-feedback" rows="2" placeholder="e.g. Run 24 trials optimizing F1, or switch to RandomForestClassifier"></textarea>
+          <textarea id="deploy-feedback" rows="2" placeholder="e.g. Run 20 trials optimizing F1, or switch to RandomForestClassifier"></textarea>
         </label>
         <div class="hitl-buttons">
           <button id="deploy-revise-btn" type="button" class="btn btn-secondary">Request Changes (Retrain)</button>
-          <button id="deploy-approve-btn" type="button" class="btn btn-approve">Lock Winner, Eval Holdout &amp; Package</button>
+          <button id="deploy-approve-btn" type="button" class="btn btn-approve">Approve Winner, Score Holdout &amp; Package</button>
         </div>
         <div id="deploy-status" class="banner hidden"></div>
       </div>
@@ -242,7 +147,7 @@
         <div id="full-model-download" class="download-row"></div>
         <label class="field field-wide" style="margin-top: 12px;">
           <span>Live Raw-Row Local Inference Tester (JSON)</span>
-          <textarea id="predict-input" rows="3" placeholder='{"age": 42, "income": 35000, "city": "Dehli"}'></textarea>
+          <textarea id="predict-input" rows="3" placeholder='{"age": 42, "income": 35000, "city": "Delhi"}'></textarea>
         </label>
         <div class="hitl-buttons" style="margin-top: 8px;">
           <button id="predict-btn" type="button" class="btn btn-primary">Run Prediction</button>

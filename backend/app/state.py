@@ -1,4 +1,4 @@
-"""RunState: shared object holding everything about a single experiment run."""
+"""RunState: shared object holding everything about a single ML experiment run."""
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -11,23 +11,15 @@ class RunState:
     target: Optional[str] = None
     goal: str = ""
     problem_type: Optional[str] = None          # classification | regression | clustering
-    status: str = "created"                     # created -> waiting_approval -> done -> waiting_deploy_approval -> packaged
+    status: str = "created"                     # created -> ready -> waiting_deploy_approval -> packaged
     df: Optional[pd.DataFrame] = None           # raw uploaded dataset
 
-    # Phase 1A outputs (before human approval)
+    # Upload + Split metadata
     plan: dict[str, Any] = field(default_factory=dict)
-    quality_report: dict[str, Any] = field(default_factory=dict)
-    eda_charts: dict[str, Any] = field(default_factory=dict)
-    cleaning_plan: dict[str, Any] = field(default_factory=dict)
-    canonical_lists: dict[str, list[str]] = field(default_factory=dict)
+    split_info: dict[str, Any] = field(default_factory=dict)
     revision_notes: list[str] = field(default_factory=list)
 
-    # Phase 1B outputs (after human approval)
-    clean_diff: dict[str, Any] = field(default_factory=dict)
-    split_info: dict[str, Any] = field(default_factory=dict)
-    post_validation: dict[str, Any] = field(default_factory=dict)
-
-    # Phase 2A outputs (validation / OOF selection ONLY — X_test untouched)
+    # Training & Validation outputs (OOF CV on train_raw ONLY — test_raw untouched)
     model_plan: dict[str, Any] = field(default_factory=dict)
     target_metric: Optional[str] = None
     target_threshold: Optional[float] = None
@@ -42,7 +34,7 @@ class RunState:
     eval_charts: dict[str, Any] = field(default_factory=dict)
     mlflow_run_id: Optional[str] = None
 
-    # Phase 2B outputs (final holdout evaluation ONCE after human lock + packaging)
+    # Final Holdout Test (scored ONCE after human lock) + Packaging
     test_metrics: dict[str, Any] = field(default_factory=dict)
     holdout_evaluated: bool = False
     evaluation_mode: str = "standard"           # standard | exploratory (if rerun after holdout revealed)
@@ -83,13 +75,8 @@ class RunState:
             "problem_type": self.problem_type,
             "status": self.status,
             "plan": self.plan,
-            "quality_report": self.quality_report,
-            "cleaning_plan": self.cleaning_plan,
-            "canonical_lists": self.canonical_lists,
-            "revision_notes": self.revision_notes,
-            "clean_diff": self.clean_diff,
             "split_info": self.split_info,
-            "post_validation": self.post_validation,
+            "revision_notes": self.revision_notes,
             "model_plan": self.model_plan,
             "target_metric": self.target_metric,
             "target_threshold": self.target_threshold,

@@ -1,6 +1,6 @@
-"""Model Benchmark Agent: runs a fast baseline, then compares candidate families via CV on train only."""
+"""Model Benchmark & Feedback Agent: compares core models via CV on train only with fold-local preprocessing."""
 import re
-from typing import Any, Literal, Optional
+from typing import Any, Optional
 import numpy as np
 import pandas as pd
 from langchain_core.tools import tool
@@ -20,24 +20,24 @@ from sklearn.preprocessing import LabelEncoder
 from app.agents import feature_agent, llm_tools
 
 MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
-    "LogisticRegression": {"family": "linear", "supports_class_weight": True, "benchmark_only": False},
-    "RandomForestClassifier": {"family": "bagging", "supports_class_weight": True, "benchmark_only": False},
-    "HistGradientBoostingClassifier": {"family": "boosting", "supports_class_weight": True, "benchmark_only": False},
-    "XGBClassifier": {"family": "boosting", "supports_class_weight": True, "benchmark_only": False},
-    "Ridge": {"family": "linear", "supports_class_weight": False, "benchmark_only": False},
-    "RandomForestRegressor": {"family": "bagging", "supports_class_weight": False, "benchmark_only": False},
-    "HistGradientBoostingRegressor": {"family": "boosting", "supports_class_weight": False, "benchmark_only": False},
-    "XGBRegressor": {"family": "boosting", "supports_class_weight": False, "benchmark_only": False},
-    "KMeans_k3": {"family": "clustering", "supports_class_weight": False, "benchmark_only": False},
-    "KMeans_k2": {"family": "clustering", "supports_class_weight": False, "benchmark_only": False},
-    "KMeans_k4": {"family": "clustering", "supports_class_weight": False, "benchmark_only": False},
-    "KMeans_k5": {"family": "clustering", "supports_class_weight": False, "benchmark_only": False},
-    "Agglomerative_k3": {"family": "clustering", "supports_class_weight": False, "benchmark_only": True},
+    "LogisticRegression": {"family": "linear", "benchmark_only": False},
+    "RandomForestClassifier": {"family": "bagging", "benchmark_only": False},
+    "HistGradientBoostingClassifier": {"family": "boosting", "benchmark_only": False},
+    "XGBClassifier": {"family": "boosting", "benchmark_only": False},
+    "Ridge": {"family": "linear", "benchmark_only": False},
+    "RandomForestRegressor": {"family": "bagging", "benchmark_only": False},
+    "HistGradientBoostingRegressor": {"family": "boosting", "benchmark_only": False},
+    "XGBRegressor": {"family": "boosting", "benchmark_only": False},
+    "KMeans_k3": {"family": "clustering", "benchmark_only": False},
+    "KMeans_k2": {"family": "clustering", "benchmark_only": False},
+    "KMeans_k4": {"family": "clustering", "benchmark_only": False},
+    "KMeans_k5": {"family": "clustering", "benchmark_only": False},
+    "Agglomerative_k3": {"family": "clustering", "benchmark_only": True},
 }
 
 
 def metric_resolution_details(problem_type: str, goal: str = "", override: Optional[str] = None) -> dict[str, Any]:
-    """Resolve (metric, higher_is_better, source) using word-boundary parsing (never raw substrings)."""
+    """Resolve (metric, higher_is_better, source) using word-boundary parsing."""
     ov = (override or "").strip().lower()
     g = (goal or "").strip().lower()
     source = "manual" if ov else "goal"
@@ -57,7 +57,6 @@ def metric_resolution_details(problem_type: str, goal: str = "", override: Optio
             return {"metric": "rmse", "higher_is_better": False, "source": source}
         return {"metric": "rmse", "higher_is_better": False, "source": "default"}
 
-    # classification: word-boundary checks prevent "account"->"acc" or "process"->"roc"
     explicit = re.search(r"(?:metric|optimize|use|target)\s*[:=]?\s*(f1|roc[-_ ]?auc|auc|accuracy|acc)\b", text)
     tok = explicit.group(1) if explicit else ""
     if tok.startswith("roc") or tok == "auc":
@@ -102,50 +101,28 @@ def candidate_names(problem_type: str) -> list[str]:
     return ["KMeans_k3", "KMeans_k2", "KMeans_k4", "KMeans_k5", "Agglomerative_k3"]
 
 
-def _xgb_scale_pos_weight(y_arr: Optional[np.ndarray], balance_strategy: str) -> float:
-    """Compute binary scale_pos_weight from training labels when class_weight balancing is active."""
-    if balance_strategy != "class_weight" or y_arr is None:
-        return 1.0
-    vals, counts = np.unique(y_arr, return_counts=True)
-    if len(vals) != 2 or counts[1] == 0:
-        return 1.0
-    return round(float(counts[0] / counts[1]), 4)
-
-
-def fold_smote_k(y_arr, n_splits: int = 5) -> int:
-    """Compute fold-safe SMOTE k_neighbors from minimum class count across CV training folds."""
-    min_class = int(pd.Series(y_arr).value_counts().min())
-    min_fold = min_class - ((min_class + n_splits - 1) // n_splits) if n_splits > 1 else min_class
-    return max(1, min(5, min_fold - 1))
-
-
 def make_estimator(
     model_name: str,
     problem_type: str,
-    balance_strategy: str = "none",
     params: Optional[dict[str, Any]] = None,
     seed: int = 42,
-    scale_pos_weight: Optional[float] = None,
 ):
-    """Instantiate an sklearn or XGBoost estimator by name with verified per-estimator support."""
+    """Instantiate an sklearn or XGBoost estimator by name."""
     p = dict(params or {})
-    cw = "balanced" if balance_strategy == "class_weight" else None
 
     if problem_type == "classification":
         if model_name == "LogisticRegression":
-            return LogisticRegression(class_weight=cw, max_iter=1000, random_state=seed, **p)
+            return LogisticRegression(max_iter=1000, random_state=seed, **p)
         if model_name == "RandomForestClassifier":
-            return RandomForestClassifier(n_estimators=p.pop("n_estimators", 150), class_weight=cw, random_state=seed, **p)
+            return RandomForestClassifier(n_estimators=p.pop("n_estimators", 150), random_state=seed, **p)
         if model_name == "HistGradientBoostingClassifier":
-            return HistGradientBoostingClassifier(class_weight=cw, random_state=seed, **p)
+            return HistGradientBoostingClassifier(random_state=seed, **p)
         if model_name == "XGBClassifier":
             from xgboost import XGBClassifier
-            spw = p.pop("scale_pos_weight", scale_pos_weight if (cw == "balanced" and scale_pos_weight) else 1.0)
             return XGBClassifier(
                 n_estimators=p.pop("n_estimators", 150),
                 max_depth=p.pop("max_depth", 4),
                 learning_rate=p.pop("learning_rate", 0.1),
-                scale_pos_weight=spw,
                 eval_metric="logloss",
                 random_state=seed,
                 **p,
@@ -174,76 +151,53 @@ def make_estimator(
     if model_name == "Agglomerative_k3":
         k = int(p.pop("n_clusters", 3))
         return AgglomerativeClustering(n_clusters=k, **p)
-    raise ValueError(f"unknown model '{model_name}' for problem_type '{problem_type}'")
+
+    raise ValueError(f"Unsupported model '{model_name}' for problem_type '{problem_type}'")
 
 
-def encode_target_if_needed(y: Optional[pd.Series]) -> tuple[Optional[np.ndarray], Optional[LabelEncoder]]:
-    """Ensure classification labels are contiguous 0..K-1 integers (required by XGBoost)."""
-    if y is None:
-        return None, None
-    le = LabelEncoder()
-    return le.fit_transform(y), le
+def encode_target_if_needed(y: pd.Series) -> tuple[np.ndarray, Optional[LabelEncoder]]:
+    """Encode non-numeric or non-zero-indexed classification targets to 0..K-1."""
+    if not pd.api.types.is_numeric_dtype(y) or pd.api.types.is_bool_dtype(y):
+        le = LabelEncoder()
+        return le.fit_transform(y.astype(str)), le
+    vals = sorted(pd.Series(y).dropna().unique().tolist())
+    if vals != list(range(len(vals))):
+        le = LabelEncoder()
+        return le.fit_transform(y), le
+    return y.to_numpy(), None
 
 
 def build_fold_pipeline(
     model_name: str,
     problem_type: str,
-    balance_strategy: str = "none",
     params: Optional[dict[str, Any]] = None,
     seed: int = 42,
-    cleaning_plan: Optional[dict[str, Any]] = None,
-    scale_pos_weight: Optional[float] = None,
-    smote_k: int = 5,
-):
-    """Wrap preprocessing (when cleaning_plan is given), fold-local SMOTE, and estimator in one Pipeline."""
-    est = make_estimator(
-        model_name, problem_type, balance_strategy=balance_strategy, params=params,
-        seed=seed, scale_pos_weight=scale_pos_weight,
-    )
-    use_smote = bool(problem_type == "classification" and balance_strategy == "smote")
-
-    if cleaning_plan is None:
-        if use_smote:
-            from imblearn.over_sampling import SMOTE
-            from imblearn.pipeline import Pipeline as ImbPipeline
-            return ImbPipeline([("smote", SMOTE(random_state=seed, k_neighbors=smote_k)), ("model", est)])
-        return est
-
-    prep = feature_agent.PlanPreprocessor(cleaning_plan)
-    if use_smote:
-        from imblearn.over_sampling import SMOTE
-        from imblearn.pipeline import Pipeline as ImbPipeline
-        return ImbPipeline([("prep", prep), ("smote", SMOTE(random_state=seed, k_neighbors=smote_k)), ("model", est)])
-    return Pipeline([("prep", prep), ("model", est)])
+) -> Pipeline:
+    """Wrap fold-local TabularPreprocessor and estimator inside one sklearn Pipeline."""
+    est = make_estimator(model_name, problem_type, params=params, seed=seed)
+    return Pipeline([("prep", feature_agent.TabularPreprocessor()), ("model", est)])
 
 
-def _cv_clustering_silhouette(
-    est_name: str,
-    X_train: pd.DataFrame,
-    cleaning_plan: Optional[dict[str, Any]],
-    cv_seed: int,
-) -> tuple[float, bool]:
-    """Compute comparable out-of-sample CV silhouette for predictable clustering models; mark others benchmark-only."""
+def _cv_clustering_silhouette(est_name: str, X_train: pd.DataFrame, cv_seed: int) -> tuple[float, bool]:
+    """Compute out-of-sample CV silhouette for predictable clustering models; mark others benchmark-only."""
     est = make_estimator(est_name, "clustering", seed=cv_seed)
     n_clusters = getattr(est, "n_clusters", 2)
     if n_clusters >= max(2, len(X_train) // 2):
         return -1.0, True
 
     if not hasattr(est, "predict"):
-        # AgglomerativeClustering cannot score unseen validation rows -> benchmark-only
-        X_t = feature_agent.PlanPreprocessor(cleaning_plan).fit_transform(X_train) if cleaning_plan is not None else X_train
+        X_t = feature_agent.TabularPreprocessor().fit_transform(X_train)
         labels = est.fit_predict(X_t)
-        score = float(silhouette_score(X_t, labels)) if len(set(labels)) >= 2 else -1.0
-        return score, True
+        return (float(silhouette_score(X_t, labels)) if len(set(labels)) >= 2 else -1.0), True
 
     n_splits = min(5, max(2, len(X_train) // 10))
     kf = KFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
     scores: list[float] = []
     for tr_idx, va_idx in kf.split(X_train):
         X_tr_f, X_va_f = X_train.iloc[tr_idx], X_train.iloc[va_idx]
-        pipe = build_fold_pipeline(est_name, "clustering", seed=cv_seed, cleaning_plan=cleaning_plan)
+        pipe = build_fold_pipeline(est_name, "clustering", seed=cv_seed)
         pipe.fit(X_tr_f)
-        X_va_t = pipe.named_steps["prep"].transform(X_va_f) if hasattr(pipe, "named_steps") else X_va_f
+        X_va_t = pipe.named_steps["prep"].transform(X_va_f)
         labels = pipe.predict(X_va_f)
         if len(set(labels)) >= 2 and len(X_va_t) > len(set(labels)):
             scores.append(float(silhouette_score(X_va_t, labels)))
@@ -257,11 +211,9 @@ def benchmark_models(
     y_train: Optional[pd.Series],
     problem_type: str,
     target_metric: str,
-    balance_strategy: str = "none",
     cv_folds: int = 5,
     seed: int = 42,
     selected_models: Optional[list[str]] = None,
-    cleaning_plan: Optional[dict[str, Any]] = None,
     cv_seed: int = 42,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Run baseline + candidate models strictly on X_train with fold-local preprocessing. Never touches X_test."""
@@ -276,7 +228,7 @@ def benchmark_models(
         for idx, name in enumerate(allowed):
             est = make_estimator(name, "clustering", seed=seed)
             n_clusters = getattr(est, "n_clusters", 2)
-            score, bench_only = _cv_clustering_silhouette(name, X_train, cleaning_plan, cv_seed)
+            score, bench_only = _cv_clustering_silhouette(name, X_train, cv_seed)
             if score < -0.99:
                 continue
             entries.append({
@@ -310,13 +262,8 @@ def benchmark_models(
         cv = KFold(n_splits=n_splits, shuffle=True, random_state=cv_seed)
 
     scorer, negate = _sklearn_scorer(target_metric, n_classes)
-    spw = _xgb_scale_pos_weight(y_arr, balance_strategy) if problem_type == "classification" else 1.0
-    smote_k = fold_smote_k(y_arr, n_splits) if problem_type == "classification" else 5
     for idx, name in enumerate(allowed):
-        pipe = build_fold_pipeline(
-            name, problem_type, balance_strategy=balance_strategy, seed=seed,
-            cleaning_plan=cleaning_plan, scale_pos_weight=spw, smote_k=smote_k,
-        )
+        pipe = build_fold_pipeline(name, problem_type, seed=seed)
         scores = cross_val_score(pipe, X_train, y_arr, cv=cv, scoring=scorer)
         mean_score = float(scores.mean())
         if negate:
@@ -347,10 +294,9 @@ def _fallback_phase2_feedback(
     if not t.strip():
         return out
 
-    # Explicit request to switch directly to an existing leaderboard model without full retrain
     mentioned_rows = [r for r in leaderboard if r.get("model_name", "").lower() in t]
     wants_pick = any(k in t for k in ("pick ", "select ", "choose ", "switch to ", "use leaderboard"))
-    wants_retrain = any(k in t for k in ("retrain", "trial", "tune", "smote", "class_weight", "roc", "auc", "f1", "accuracy", "rmse", "mae", "r2"))
+    wants_retrain = any(k in t for k in ("retrain", "trial", "tune", "roc", "auc", "f1", "accuracy", "rmse", "mae", "r2"))
     if mentioned_rows and wants_pick and not wants_retrain:
         tuned = [r for r in mentioned_rows if r.get("stage") == "optuna_tuned"]
         chosen = (tuned or mentioned_rows)[0]
@@ -375,14 +321,6 @@ def _fallback_phase2_feedback(
     if m_trials:
         out["n_trials"] = max(2, min(100, int(m_trials.group(1))))
 
-    if problem_type == "classification":
-        if any(p in t for p in ("no smote", "without smote", "skip smote", "disable smote", "no balanc")):
-            out["balance_strategy"] = "none"
-        elif "class_weight" in t or "class weight" in t:
-            out["balance_strategy"] = "class_weight"
-        elif "smote" in t:
-            out["balance_strategy"] = "smote"
-
     cand = [m for m in candidate_names(problem_type) if m.lower() in t]
     if cand:
         out["selected_models"] = cand
@@ -395,11 +333,10 @@ def interpret_phase2_feedback(
     current_metric: Optional[str],
     current_threshold: Optional[float],
     current_n_trials: int,
-    current_balance: str,
     leaderboard: list[dict[str, Any]],
     selected_models: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    """Send HITL #2 feedback directly to Gemini with bound Phase 2 tools (offline fallback if no API key)."""
+    """Route deploy-checkpoint human feedback via Gemini tools (with keyword fallback when offline)."""
     fb = (feedback or "").strip()
     if not fb:
         return {"action": "revise", "reasoning": ""}
@@ -409,13 +346,12 @@ def interpret_phase2_feedback(
         return _fallback_phase2_feedback(problem_type, fb, leaderboard)
 
     candidates = candidate_names(problem_type)
-    board_names = [r["model_name"] for r in leaderboard]
     state_box: dict[str, Any] = {"action": None, "retrain_touched": False}
     reasons: list[str] = []
 
     @tool
     def set_target_metric(metric: str, target_threshold: Optional[float] = None, reason: str = "") -> str:
-        """Update the Phase 2 target evaluation metric and optional retry threshold."""
+        """Update the target evaluation metric and optional retry threshold."""
         state_box["target_metric"] = metric.strip().lower()
         if target_threshold is not None:
             state_box["target_threshold"] = float(target_threshold)
@@ -437,7 +373,7 @@ def interpret_phase2_feedback(
 
     @tool
     def select_candidate_models(models: list[str], reason: str = "") -> str:
-        """Restrict Phase 2 benchmarking and tuning to specific candidate model names."""
+        """Restrict benchmarking and tuning to specific candidate model names."""
         valid = [m for m in models if m in candidates]
         if valid:
             state_box["selected_models"] = valid
@@ -445,15 +381,6 @@ def interpret_phase2_feedback(
         if reason:
             reasons.append(reason)
         return f"selected_models={valid}"
-
-    @tool
-    def set_balance_strategy(strategy: Literal["smote", "class_weight", "none"], reason: str = "") -> str:
-        """Update class balancing strategy for Phase 2 retraining ('smote', 'class_weight', or 'none')."""
-        state_box["balance_strategy"] = strategy if problem_type == "classification" else "none"
-        state_box["retrain_touched"] = True
-        if reason:
-            reasons.append(reason)
-        return f"balance_strategy={state_box['balance_strategy']}"
 
     @tool
     def pick_leaderboard_model(model_name: str, stage: Optional[str] = None, reason: str = "") -> str:
@@ -471,7 +398,7 @@ def interpret_phase2_feedback(
 
     @tool
     def retrain_with_current_settings(reason: str = "") -> str:
-        """Trigger Phase 2 retraining keeping current metric, models, and tuning settings."""
+        """Trigger retraining keeping current metric, models, and tuning settings."""
         state_box["retrain_touched"] = True
         if reason:
             reasons.append(reason)
@@ -481,7 +408,6 @@ def interpret_phase2_feedback(
         set_target_metric,
         set_tuning_budget,
         select_candidate_models,
-        set_balance_strategy,
         pick_leaderboard_model,
         retrain_with_current_settings,
     ]
@@ -491,16 +417,15 @@ def interpret_phase2_feedback(
         for r in leaderboard[:8]
     ]
     prompt = (
-        "You are the Model Orchestrator reviewing human feedback at the Phase 2 Deploy Checkpoint.\n"
+        "You are the ML Experiment Orchestrator reviewing human feedback at the model review checkpoint.\n"
         f"Problem type: {problem_type}\n"
         f"Current settings: target_metric={current_metric}, target_threshold={current_threshold}, "
-        f"n_trials={current_n_trials}, balance_strategy={current_balance}, selected_models={selected_models or candidates}\n"
+        f"n_trials={current_n_trials}, selected_models={selected_models or candidates}\n"
         f"Available candidate models: {candidates}\n"
         f"Current leaderboard: {board_summary}\n"
         f"Human feedback: {fb!r}\n\n"
-        "Decide what the user wants and call the matching tool(s). If they only want to switch to a model "
-        "already on the leaderboard without retraining, call pick_leaderboard_model. Otherwise call the "
-        "relevant retraining tools (leave unmentioned settings unchanged)."
+        "Call pick_leaderboard_model if the user only wants to select a model already on the leaderboard; "
+        "otherwise call the retraining tools for whatever settings they asked to change."
     )
     try:
         msg = llm.bind_tools(tools).invoke(prompt)

@@ -18,48 +18,33 @@ def test_single_langgraph_runs_end_to_end_with_interrupts_and_retries(tmp_path):
     graph = build_orchestrator_graph(checkpointer=MemorySaver())
     cfg = {"configurable": {"thread_id": "g1"}}
 
-    # 1. Start graph -> pauses at pre_transform_checkpoint
+    # 1. Start graph -> validates & splits into train_raw/test_raw -> pauses at train_ready_gate
     s1 = graph.invoke(
         {
             "run_id": "g1",
             "out_dir": str(out_dir),
             "target": "churn",
             "goal": "Predict customer churn, metric = F1",
-            "run_profile": False,
             "artifacts": {"raw_csv": str(raw_csv)},
         },
         config=cfg,
     )
-    assert s1["status"] == "waiting_approval"
+    assert s1["status"] == "ready"
     assert "__interrupt__" in s1
 
-    # 2. Resume with revise -> loops back to cleaning_plan and pauses again
-    s2 = graph.invoke(
-        Command(resume={"action": "revise", "feedback": "Use MAD for outliers and SMOTE for balancing"}),
-        config=cfg,
-    )
-    assert s2["status"] == "waiting_approval"
-    assert s2["cleaning_plan"]["outliers"]["method"] == "mad"
-    assert s2["cleaning_plan"]["balancing"]["strategy"] == "smote"
+    # 2. Resume -> runs CV benchmark + Optuna + retries on train_raw ONLY (never test_raw) -> deploy_checkpoint
+    s2 = graph.invoke(Command(resume={"target_metric": "f1", "target_threshold": 0.999, "n_trials": 4}), config=cfg)
+    assert s2["status"] == "waiting_deploy_approval"
+    assert s2["retry_count"] == 3
+    assert s2.get("test_metrics") == {}
+    assert "f1" in s2.get("val_metrics", {})
+    assert "shap_importance" in s2["eval_charts"]
+    assert s2["mlflow_run_id"]
 
-    # 3. Resume with approve -> runs Phase 1B preprocessing & pauses at training_handoff_gate
-    s3 = graph.invoke(Command(resume={"action": "approve", "apply_transforms": True}), config=cfg)
-    assert s3["status"] == "done"
-    assert s3["post_validation"]["passed"] is True
-
-    # 4. Resume handoff -> runs Phase 2A (validation OOF retry loop ONLY, never X_test) -> pauses at deploy_checkpoint
-    s4 = graph.invoke(Command(resume={"target_metric": "f1", "target_threshold": 0.999, "n_trials": 4}), config=cfg)
-    assert s4["status"] == "waiting_deploy_approval"
-    assert s4["retry_count"] == 3
-    assert s4.get("test_metrics") == {}
-    assert "f1" in s4.get("val_metrics", {})
-    assert "shap_importance" in s4["eval_charts"]
-    assert s4["mlflow_run_id"]
-
-    # 5. Resume deploy approval -> evaluates untouched holdout X_test ONCE, packages full_model.joblib, ends
-    s5 = graph.invoke(Command(resume={"action": "approve"}), config=cfg)
-    assert s5["status"] == "packaged"
-    assert s5["packaged"] is True
-    assert s5["holdout_evaluated"] is True
-    assert "f1" in s5["test_metrics"]
-    assert Path(s5["artifacts"]["full_model"]).exists()
+    # 3. Resume deploy approval -> evaluates untouched holdout test_raw ONCE, packages full_model.joblib, ends
+    s3 = graph.invoke(Command(resume={"action": "approve"}), config=cfg)
+    assert s3["status"] == "packaged"
+    assert s3["packaged"] is True
+    assert s3["holdout_evaluated"] is True
+    assert "f1" in s3["test_metrics"]
+    assert Path(s3["artifacts"]["full_model"]).exists()

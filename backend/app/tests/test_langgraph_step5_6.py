@@ -21,25 +21,24 @@ def test_auto_train_single_graph_and_db_reload_recovery(tmp_path, monkeypatch):
         data={"target": "churn", "goal": "Predict churn, metric = F1"},
     ).json()
     rid = created["run_id"]
-    assert created["status"] == "waiting_approval"
+    assert created["status"] == "ready"
 
     # Simulate server restart wiping in-memory RUNS; _get() must reload from DB cleanly
     main.RUNS.clear()
     reloaded = client.get(f"/api/runs/{rid}")
     assert reloaded.status_code == 200
     assert reloaded.json()["run_id"] == rid
-    assert client.get(f"/api/runs/{rid}/eda").status_code == 200
 
     # History endpoint returns persisted run
     history = client.get("/api/runs").json()
     assert any(r["run_id"] == rid for r in history)
 
-    # One-click auto_train=True runs Phase 1B -> Phase 2 straight through in one LangGraph invoke
-    trained = client.post(
-        f"/api/runs/{rid}/approve",
-        json={"apply_transforms": True, "auto_train": True},
+    # One-step upload + auto_train=True runs split -> train -> deploy_checkpoint straight through
+    auto = client.post(
+        "/api/runs",
+        files={"file": ("auto.csv", csv)},
+        data={"target": "churn", "goal": "Predict churn, metric = F1", "auto_train": "true", "n_trials": "4"},
     ).json()
-    assert trained["status"] == "waiting_deploy_approval"
-    assert trained["post_validation"]["passed"] is True
-    assert len(trained["leaderboard"]) >= 5
-    assert trained["mlflow_run_id"]
+    assert auto["status"] == "waiting_deploy_approval"
+    assert len(auto["leaderboard"]) >= 5
+    assert auto["mlflow_run_id"]

@@ -1,4 +1,4 @@
-"""FastAPI app for ML Experiment Orchestrator. Run: uvicorn app.main:app --reload (from backend/)"""
+"""FastAPI app for the Pure ML Experiment Orchestrator. Run: uvicorn app.main:app --reload (from backend/)"""
 import json
 import time
 import uuid
@@ -9,12 +9,12 @@ from typing import Any, Optional
 import joblib
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app import db
-from app.agents import eda_agent, orchestrator
+from app.agents import orchestrator
 from app.pipeline import runner, validation
 from app.state import RunState
 
@@ -40,26 +40,6 @@ FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
 async def unhandled_exception_handler(_request: Request, exc: Exception):
     """Ensure unexpected errors return sanitized JSON inside CORSMiddleware (never CORS-less 500s)."""
     return JSONResponse(status_code=500, content={"detail": f"Internal server error: {type(exc).__name__}"})
-
-
-class RevisionRequest(BaseModel):
-    feedback: str = ""
-    canonical_lists: dict[str, list[str]] | None = None
-    outlier_method: str | None = None
-    balance_strategy: str | None = None
-    drop_duplicates: bool | None = None
-
-
-class Approval(BaseModel):
-    cities: list[str] | None = None
-    canonical_lists: dict[str, list[str]] | None = None
-    apply_transforms: bool = True
-    train_baseline: bool = False
-    auto_train: bool = False
-    target_metric: str | None = None
-    target_threshold: float | None = None
-    n_trials: int | None = None
-    selected_models: list[str] | None = None
 
 
 class TrainRequest(BaseModel):
@@ -88,16 +68,9 @@ class PredictRequest(BaseModel):
 DOWNLOADABLE_ARTIFACTS = {
     "train_raw",
     "test_raw",
-    "X_train_ready",
-    "X_test_ready",
-    "y_train",
-    "y_test",
-    "prep_pipeline",
-    "pipeline",
     "best_model",
     "full_model",
     "run_log",
-    "profile_html",
 }
 
 
@@ -108,10 +81,7 @@ def _get(run_id: str) -> RunState:
             RUNS[run_id] = loaded
     if run_id not in RUNS:
         raise HTTPException(404, "run not found")
-    state = RUNS[run_id]
-    if not state.eda_charts and state.df is not None and state.status != "rejected":
-        state.eda_charts = eda_agent.generate_eda(state.df, target=state.target, problem_type=state.problem_type)
-    return state
+    return RUNS[run_id]
 
 
 def _launch_job(state: RunState, action: str, fn) -> dict[str, Any]:
@@ -177,9 +147,13 @@ async def create_run(
     file: UploadFile = File(...),
     target: Optional[str] = Form(None),
     goal: str = Form(""),
+    auto_train: bool = Form(False),
+    target_metric: Optional[str] = Form(None),
+    target_threshold: Optional[float] = Form(None),
+    n_trials: int = Form(12),
     async_run: bool = Query(False),
 ):
-    """Upload a CSV + optional target/goal. Runs Phase 1A up to pre-transform approval."""
+    """Upload a CSV + optional target/goal. Validates and splits into train_raw/test_raw (or auto-trains)."""
     run_id = uuid.uuid4().hex[:8]
     clean_target = target.strip() if target and target.strip() else None
     raw = await file.read()
@@ -192,11 +166,19 @@ async def create_run(
         db.save_run(state)
         return state.to_view()
 
-    state = RunState(run_id=run_id, target=clean_target, goal=goal, df=df, status="running_phase1a")
+    state = RunState(run_id=run_id, target=clean_target, goal=goal, df=df, status="uploading")
     RUNS[run_id] = state
+    fn = lambda: orchestrator.create_and_split(
+        state,
+        runner.run_dir(state),
+        auto_train=auto_train,
+        target_metric=(target_metric.strip() if target_metric and target_metric.strip() else None),
+        target_threshold=target_threshold,
+        n_trials=n_trials,
+    )
     if async_run:
-        return _launch_job(state, "phase1a", lambda: orchestrator.run_phase1a(state, runner.run_dir(state)))
-    orchestrator.run_phase1a(state, runner.run_dir(state))
+        return _launch_job(state, "upload_split", fn)
+    fn()
     return state.to_view()
 
 
@@ -228,7 +210,6 @@ def stream_events(
             for idx, ev in enumerate(state.events, start=1):
                 yield f"id: {idx}\ndata: {json.dumps(ev)}\n\n"
 
-        # If a background job is currently active, tail events until it finishes (max 120s per SSE window)
         deadline = time.monotonic() + 120.0
         while db.get_active_job(run_id) is not None and time.monotonic() < deadline:
             time.sleep(0.4)
@@ -246,124 +227,21 @@ def stream_events(
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
-@app.get("/api/runs/{run_id}/profile")
-def get_profile(run_id: str):
-    """Serve the generated ydata-profiling HTML report."""
-    state = _get(run_id)
-    raw_val = state.artifacts.get("profile_html")
-    if not raw_val:
-        raise HTTPException(404, "profile report not available")
-    path = Path(str(raw_val)) if Path(str(raw_val)).exists() else runner.resolve_artifact_path(run_id, raw_val)
-    if not path.exists():
-        raise HTTPException(404, "profile report not available")
-    return HTMLResponse(path.read_text(encoding="utf-8"))
-
-
-@app.get("/api/runs/{run_id}/eda")
-def get_eda(run_id: str):
-    """Return Plotly EDA chart specs and summary tables (regenerates from restored raw CSV if reloaded)."""
-    state = _get(run_id)
-    if not state.eda_charts and state.df is not None:
-        state.eda_charts = eda_agent.generate_eda(state.df, target=state.target, problem_type=state.problem_type)
-    if not state.eda_charts:
-        raise HTTPException(404, "EDA results not available")
-    return state.eda_charts
-
-
-@app.post("/api/runs/{run_id}/request-changes")
-def request_changes(run_id: str, body: RevisionRequest, async_run: bool = Query(False)):
-    """Loop back to the Orchestrator & Data Cleaning Agent with human feedback."""
-    state = _get(run_id)
-    if state.status not in {"waiting_approval", "changes_requested"}:
-        raise HTTPException(409, f"cannot request changes while status is '{state.status}'")
-    typed_ov = {
-        k: v
-        for k, v in {
-            "outlier_method": body.outlier_method,
-            "balance_strategy": body.balance_strategy,
-            "drop_duplicates": body.drop_duplicates,
-        }.items()
-        if v is not None
-    }
-    if async_run:
-        return _launch_job(
-            state, "revise_phase1a",
-            lambda: orchestrator.revise_phase1a(
-                state, feedback=body.feedback, canonical_overrides=body.canonical_lists, typed_overrides=typed_ov
-            ),
-        )
-    try:
-        orchestrator.revise_phase1a(
-            state, feedback=body.feedback, canonical_overrides=body.canonical_lists, typed_overrides=typed_ov
-        )
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    return state.to_view()
-
-
-@app.post("/api/runs/{run_id}/approve")
-def approve(run_id: str, body: Approval, async_run: bool = Query(False)):
-    """Human pre-transform approval checkpoint."""
-    state = _get(run_id)
-    if state.status != "waiting_approval":
-        raise HTTPException(409, f"run is '{state.status}', not waiting for approval")
-
-    if body.canonical_lists:
-        state.canonical_lists.update(body.canonical_lists)
-
-    city_col = state.plan.get("city_column")
-    cities = body.cities or state.canonical_lists.get(city_col or "", []) or state.plan.get("suggested_cities", [])
-    if city_col and cities:
-        merged_canon = dict(state.canonical_lists)
-        merged_canon[city_col] = cities
-    else:
-        merged_canon = dict(state.canonical_lists)
-
-    if not body.apply_transforms:
-        orchestrator.approve_plan_only(state, canonical_lists=merged_canon)
-        return state.to_view()
-
-    if async_run:
-        return _launch_job(
-            state, "phase1b",
-            lambda: orchestrator.run_phase1b(
-                state, runner.run_dir(state),
-                train_baseline=body.train_baseline,
-                auto_train=body.auto_train,
-                canonical_lists=merged_canon,
-                target_metric=body.target_metric,
-                target_threshold=body.target_threshold,
-                n_trials=body.n_trials,
-                selected_models=body.selected_models,
-            ),
-        )
-    orchestrator.run_phase1b(
-        state,
-        runner.run_dir(state),
-        train_baseline=body.train_baseline,
-        auto_train=body.auto_train,
-        canonical_lists=merged_canon,
-        target_metric=body.target_metric,
-        target_threshold=body.target_threshold,
-        n_trials=body.n_trials,
-        selected_models=body.selected_models,
-    )
-    return state.to_view()
-
-
 @app.post("/api/runs/{run_id}/train")
-def train_phase2(run_id: str, body: TrainRequest, async_run: bool = Query(False)):
-    """Run Phase 2A model benchmark, Optuna tuning, OOF validation retry loop, SHAP insights, and MLflow logging."""
+def train_models(run_id: str, body: TrainRequest, async_run: bool = Query(False)):
+    """Run benchmark, Optuna tuning, OOF validation retry loop, SHAP insights, and MLflow logging."""
     state = _get(run_id)
     try:
         validation.validate_training_ready(state)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
+    if state.status != "ready":
+        raise HTTPException(409, f"cannot start training while status is '{state.status}'")
 
     if async_run:
         return _launch_job(
-            state, "phase2",
-            lambda: orchestrator.run_phase2(
+            state, "train",
+            lambda: orchestrator.start_training(
                 state, runner.run_dir(state),
                 target_metric=body.target_metric,
                 target_threshold=body.target_threshold,
@@ -372,7 +250,7 @@ def train_phase2(run_id: str, body: TrainRequest, async_run: bool = Query(False)
             ),
         )
     try:
-        orchestrator.run_phase2(
+        orchestrator.start_training(
             state,
             runner.run_dir(state),
             target_metric=body.target_metric,
@@ -387,7 +265,7 @@ def train_phase2(run_id: str, body: TrainRequest, async_run: bool = Query(False)
 
 @app.get("/api/runs/{run_id}/leaderboard")
 def get_leaderboard(run_id: str):
-    """Return Phase 2 CV leaderboard, OOF validation metrics, and final holdout test metrics (after lock)."""
+    """Return CV leaderboard, OOF validation metrics, and final holdout test metrics (after lock)."""
     state = _get(run_id)
     if not state.leaderboard:
         raise HTTPException(404, "leaderboard not available")
@@ -422,12 +300,10 @@ def get_insights(run_id: str):
 
 @app.post("/api/runs/{run_id}/select-model")
 def select_leaderboard_model(run_id: str, body: SelectModelRequest):
-    """Manually pick a candidate from the leaderboard on validation metrics before final holdout lock."""
+    """Manually pick a candidate by entry_id from the leaderboard on validation metrics before holdout lock."""
     state = _get(run_id)
     try:
-        orchestrator.select_model(
-            state, runner.run_dir(state), entry_id=body.entry_id
-        )
+        orchestrator.select_model(state, runner.run_dir(state), entry_id=body.entry_id)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return state.to_view()
@@ -435,13 +311,13 @@ def select_leaderboard_model(run_id: str, body: SelectModelRequest):
 
 @app.post("/api/runs/{run_id}/deploy-request-changes")
 def deploy_request_changes(run_id: str, body: DeployRevisionRequest, async_run: bool = Query(False)):
-    """Route human feedback through LLM tool-calling to retrain or switch candidate on validation splits."""
+    """Retrain or switch candidate on validation splits via natural language feedback or typed settings."""
     state = _get(run_id)
-    if state.status not in {"waiting_deploy_approval", "packaged", "deployed"}:
-        raise HTTPException(409, f"cannot revise Phase 2 while status is '{state.status}'")
+    if state.status not in {"waiting_deploy_approval", "packaged"}:
+        raise HTTPException(409, f"cannot revise training while status is '{state.status}'")
     if async_run:
         return _launch_job(
-            state, "revise_phase2",
+            state, "revise",
             lambda: orchestrator.revise_phase2(
                 state, runner.run_dir(state),
                 feedback=body.feedback,
@@ -468,7 +344,7 @@ def deploy_request_changes(run_id: str, body: DeployRevisionRequest, async_run: 
 
 @app.post("/api/runs/{run_id}/deploy-approve")
 def deploy_approve(run_id: str, async_run: bool = Query(False)):
-    """Human lock: evaluates untouched holdout X_test once and packages full_model.joblib."""
+    """Human lock: evaluates untouched holdout test_raw ONCE and packages full_model.joblib."""
     state = _get(run_id)
     if state.status != "waiting_deploy_approval":
         raise HTTPException(409, f"run is '{state.status}', not waiting for packaging approval")
@@ -486,7 +362,7 @@ def predict_one(run_id: str, body: PredictRequest):
     """Run local raw-row inference using the packaged full_model.joblib bundle."""
     state = _get(run_id)
     raw_val = state.artifacts.get("full_model")
-    if state.status not in {"packaged", "deployed"} or not raw_val:
+    if state.status != "packaged" or not raw_val:
         raise HTTPException(409, "model is not packaged for local inference yet")
     full_path = Path(str(raw_val)) if Path(str(raw_val)).exists() else runner.resolve_artifact_path(run_id, raw_val)
     if not full_path.exists():
@@ -500,7 +376,7 @@ def predict_one(run_id: str, body: PredictRequest):
 
 @app.get("/api/runs/{run_id}/download/{artifact_name}")
 def download_artifact(run_id: str, artifact_name: str):
-    """Download a saved Phase 1A/1B/2 artifact (CSV, joblib pipeline, run_log, or profile HTML)."""
+    """Download a saved artifact (train_raw, test_raw, best_model, full_model, run_log)."""
     if artifact_name not in DOWNLOADABLE_ARTIFACTS:
         raise HTTPException(404, "unknown artifact")
     state = _get(run_id)

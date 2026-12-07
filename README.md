@@ -1,10 +1,10 @@
 # ML Experiment Orchestrator
 
 ## What it does
-An agentic, human-in-the-loop tabular ML workflow that takes a raw CSV from data validation and cleaning through cross-validated model tuning, explainability, and local inference packaging.
-Every preprocessing decision and model selection runs with human checkpoints so there is zero test-set leakage before final approval.
+An agentic, human-in-the-loop ML Experiment Orchestrator that validates an uploaded CSV, splits train and holdout test first, runs fold-local preprocessing with CV benchmarking and Optuna hyperparameter tuning, and packages the approved winner for local inference.
+Human review sits between CV evaluation and final holdout scoring so there is zero test-set leakage before approval.
 
-**Flow:** `Upload CSV -> Validate and profile -> Review cleaning plan (human check 1) -> Clean + split + train preview -> Cross-validated training and tuning on train data -> Review model (human check 2 and 3) -> Score test set once -> Package`
+**Flow:** `Upload + Validation -> Train/Test Split -> Automatic Preprocessing (fold-local) -> Models + CV + Optuna Tuning -> Hyperparameter Leaderboard & SHAP -> Model Approve Checkpoint -> Score Test Set Once -> Package + Predict`
 
 ---
 
@@ -12,11 +12,8 @@ Every preprocessing decision and model selection runs with human checkpoints so 
 
 Everything is selected on the training data with cross-validation. The test set is scored once, after I approve the model.
 
-- **Zero Test-Set Leakage:** Raw data is cleaned with split-safe canonical rules and split into `train_raw` / `test_raw`. Benchmarking, Optuna tuning, OOF probability cutoff selection, retries, and manual model switching run **strictly on `train_raw` inside fold-local pipelines** (`PlanPreprocessor` + optional `SMOTE` inside each CV fold). Untouched `test_raw` is evaluated **once** only after human approval locks the winning model, params, and preprocessing. Any retraining after final holdout evaluation is explicitly tagged **`exploratory`**.
-- **3 Human-in-the-Loop Checkpoints:**
-  1. **Pre-Transform Plan Review (`waiting_approval`):** Review quality score, Plotly EDA, `ydata-profiling` HTML, canonical text lists, and cleaning plan. Submit natural-language feedback or typed overrides, or approve directly.
-  2. **Post-Cleaning Handoff (`done`):** Inspect before/after diff, train/test split counts, and downloadable Phase 1B preview exports (`X_train_ready`, `X_test_ready`, `prep_pipeline`, `run_log`), then launch Phase 2.
-  3. **Model Review & Packaging Gate (`waiting_deploy_approval` -> `packaged`):** Inspect the CV leaderboard, Validation OOF metrics/charts, and SHAP drivers; request changes or manually pick a leaderboard candidate before locking the model, running final untouched holdout evaluation once, and packaging `full_model.joblib` for local inference.
+- **Zero Test-Set Leakage:** Uploaded CSVs are validated with Pandera and split immediately into `train_raw` / `test_raw` (stratified for classification). Benchmarking, Optuna hyperparameter tuning, OOF binary threshold selection, retries, and manual model switching run **strictly on `train_raw` inside fold-local sklearn pipelines** (`TabularPreprocessor`: numeric median impute + `StandardScaler`, categorical constant impute + `OneHotEncoder(handle_unknown="ignore")`). Untouched `test_raw` is scored **once** only after human approval locks the winning candidate. Any rerun after final holdout evaluation is tagged **`exploratory`**.
+- **Model Review Checkpoint (`waiting_deploy_approval` -> `packaged`):** Inspect the CV leaderboard, Validation OOF metrics/charts, and SHAP drivers; pick any leaderboard row by `entry_id` or request retraining before approving the model, scoring the untouched test split once, and packaging `full_model.joblib` for `/predict`.
 - **Durable Postgres / Supabase Checkpoints & Artifacts:** Run states, LangGraph checkpoints (`PostgresSaver`), portable artifact blobs (`orchestrator_artifacts`), and job/event timelines (`orchestrator_jobs`, `orchestrator_events`) survive container restarts.
 
 ---
@@ -85,6 +82,6 @@ Open `http://127.0.0.1:8000` in your browser. Verify health at `GET /health`.
 Run all automated tests cleanly in offline mode:
 ```powershell
 cd backend
-$env:GEMINI_API_KEY=''; $env:TAVILY_API_KEY=''; $env:DATABASE_URL=''
-..\.venv\Scripts\python.exe -m pytest app/tests/ -v
+$env:GEMINI_API_KEY=' '; $env:TAVILY_API_KEY=' '; $env:DATABASE_URL=' '
+..\.venv\Scripts\python.exe -m pytest app/tests/ -q
 ```
