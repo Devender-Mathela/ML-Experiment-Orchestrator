@@ -12,13 +12,36 @@ Human review sits between CV evaluation and final holdout scoring so there is ze
 
 Everything is selected on the training data with cross-validation. The test set is scored once, after I approve the model.
 
-- **Zero Test-Set Leakage:** Uploaded CSVs are validated with Pandera and split immediately into `train_raw` / `test_raw` (stratified for classification). Benchmarking, Optuna hyperparameter tuning, OOF binary threshold selection, retries, and manual model switching run **strictly on `train_raw` inside fold-local sklearn pipelines** (`TabularPreprocessor`: numeric median impute + `StandardScaler`, categorical constant impute + `OneHotEncoder(handle_unknown="ignore")`). Untouched `test_raw` is scored **once** only after human approval locks the winning candidate. Any rerun after final holdout evaluation is tagged **`exploratory`**.
-- **Model Review Checkpoint (`waiting_deploy_approval` -> `packaged`):** Inspect the CV leaderboard, Validation OOF metrics/charts, and SHAP drivers; pick any leaderboard row by `entry_id` or request retraining before approving the model, scoring the untouched test split once, and packaging `full_model.joblib` for `/predict`.
-- **Durable Postgres / Supabase Checkpoints & Artifacts:** Run states, LangGraph checkpoints (`PostgresSaver`), portable artifact blobs (`orchestrator_artifacts`), and job/event timelines (`orchestrator_jobs`, `orchestrator_events`) survive container restarts.
+```mermaid
+flowchart LR
+  U["1. Upload CSV + Goal"] --> V["2. Validate + Split (train_raw / test_raw)"]
+  V --> P["3. Fold-Local Prep (Impute + Scale + OneHot)"]
+  P --> B["4. Core Benchmark + Optuna Tuning (CV on train_raw)"]
+  B --> E["5. OOF Metrics + SHAP + Leaderboard"]
+  E --> G{"6. Human Approval Gate"}
+  G -- "Pick entry_id / Retrain" --> B
+  G -- "Unsupported feedback" --> T["Tavily Advisory"] --> G
+  G -- "Approve Winner" --> H["7. Score untouched test_raw ONCE"]
+  H --> J["8. Package full_model.joblib + /predict"]
+```
+
+- **Zero Test-Set Leakage:** Uploaded CSVs are validated (`.csv` guardrail, Pandera schema, `>=50` rows, `>=2` columns, non-null columns/target, `>=2` rows per class) and split immediately into `train_raw` / `test_raw`. Benchmarking, Optuna tuning, OOF probability cutoff tuning, retries, and model switching run **strictly on `train_raw` inside fold-local pipelines**. Untouched `test_raw` is scored **once** only after human approval locks the winning candidate. Any rerun after final holdout evaluation is tagged **`exploratory`**.
+- **Human Model Review (`waiting_deploy_approval` -> `packaged`):** Inspect the CV leaderboard, Validation OOF metrics/charts, and SHAP drivers; pick any row by `entry_id`, retrain with natural-language or typed settings (with Tavily web-search advisory fallback on unsupported requests), or approve to score `test_raw` once and package `full_model.joblib`.
+- **Durable Postgres / Supabase Checkpoints & Client-Scoped History:** Run states, LangGraph checkpoints (`PostgresSaver`), portable cross-OS artifacts (`orchestrator_artifacts`), and job/event timelines survive restarts; Recent Runs are scoped per browser `client_id`.
 
 ---
 
-## Local Setup
+## Quickstart (Docker — One Command)
+
+Start **PostgreSQL + FastAPI Backend + Static Frontend** together:
+```powershell
+docker compose up --build
+```
+Open `http://127.0.0.1:8000` (health check at `GET /health`). Optional keys in `.env` (`GEMINI_API_KEY`, `TAVILY_API_KEY`) enable LLM feedback routing and Tavily advisory search.
+
+---
+
+## Local Setup (Without Docker)
 
 ### 1. Python Environment
 ```powershell
@@ -71,15 +94,17 @@ Open `http://127.0.0.1:8000` in your browser. Verify health at `GET /health`.
 - **Validation Metrics (`val_metrics`):** Out-of-fold (OOF) CV estimates on `train_raw` used for ranking, threshold selection, retries, and human review before holdout evaluation.
 - **Final Holdout Metrics (`test_metrics`):** Computed **once** on untouched `test_raw` after human approval locks the winning candidate and preprocessing pipeline.
 - **Limits:**
-  - Minimum **50 rows**, **>=2 columns**, and **>=2 distinct values** (with `>=2` samples per class for stratified splitting/CV).
+  - Minimum **50 rows**, **>=2 columns**, no 100%-null columns, and **>=2 distinct values** (with `>=2` samples per class for stratified splitting/CV).
   - Non-predicting clustering algorithms (`AgglomerativeClustering`) are marked `benchmark_only` and cannot be packaged for `/predict`.
   - Render Free Tier spins down web containers after ~15 minutes of inactivity (first request takes ~30–60s to wake) and caps RAM at 512 MB. Large files (>12 MB artifact size) are skipped from Postgres blob backup.
   - Packaging produces a local `full_model.joblib` inference bundle (`status = "packaged"`) served via `/api/runs/{run_id}/predict`; it is not an external Kubernetes/microservice deploy.
 
 ---
 
-## Smoke Tests
-Run all automated tests cleanly in offline mode:
+## Smoke Tests & CI
+GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the full offline `pytest` suite automatically on every push and pull request.
+
+Run locally in offline mode:
 ```powershell
 cd backend
 $env:GEMINI_API_KEY=' '; $env:TAVILY_API_KEY=' '; $env:DATABASE_URL=' '
