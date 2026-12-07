@@ -1,4 +1,4 @@
-"""Optuna Tuning & Leaderboard Agent: tunes top CV candidates strictly on train, stacks OOF bases, and ranks all models."""
+"""Optuna Tuning & Leaderboard Agent: tunes top CV candidates strictly on train and ranks all models."""
 from typing import Any, Optional
 import numpy as np
 import pandas as pd
@@ -7,49 +7,28 @@ from sklearn.model_selection import KFold, StratifiedKFold, cross_val_predict, c
 from app.agents import model_agent
 
 
-def _suggest_params(trial: Any, model_name: str, search_mode: str = "standard") -> dict[str, Any]:
-    wide = search_mode == "wide"
+def _suggest_params(trial: Any, model_name: str) -> dict[str, Any]:
     if model_name == "LogisticRegression":
-        lo, hi = (0.005, 50.0) if wide else (0.05, 10.0)
-        return {"C": trial.suggest_float("C", lo, hi, log=True)}
+        return {"C": trial.suggest_float("C", 0.05, 10.0, log=True)}
     if model_name == "Ridge":
-        lo, hi = (0.005, 100.0) if wide else (0.05, 20.0)
-        return {"alpha": trial.suggest_float("alpha", lo, hi, log=True)}
-    if model_name == "GaussianNB":
-        lo, hi = (1e-11, 1e-5) if wide else (1e-10, 1e-7)
-        return {"var_smoothing": trial.suggest_float("var_smoothing", lo, hi, log=True)}
-    if model_name in {"BaggingClassifier", "BaggingRegressor"}:
+        return {"alpha": trial.suggest_float("alpha", 0.05, 20.0, log=True)}
+    if model_name in {"RandomForestClassifier", "RandomForestRegressor"}:
         return {
-            "n_estimators": trial.suggest_int("n_estimators", 30, 120 if wide else 80, step=10),
-            "max_samples": trial.suggest_float("max_samples", 0.5 if wide else 0.7, 1.0),
-            "max_features": trial.suggest_float("max_features", 0.5 if wide else 0.7, 1.0),
-        }
-    if model_name in {"RandomForestClassifier", "RandomForestRegressor", "ExtraTreesClassifier", "ExtraTreesRegressor"}:
-        return {
-            "n_estimators": trial.suggest_int("n_estimators", 80, 260 if wide else 220, step=20),
-            "max_depth": trial.suggest_int("max_depth", 2 if wide else 3, 18 if wide else 12),
-            "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 5 if wide else 3),
-        }
-    if model_name in {"GradientBoostingClassifier", "GradientBoostingRegressor"}:
-        return {
-            "n_estimators": trial.suggest_int("n_estimators", 60, 220 if wide else 160, step=20),
-            "max_depth": trial.suggest_int("max_depth", 2, 6 if wide else 5),
-            "learning_rate": trial.suggest_float("learning_rate", 0.02 if wide else 0.03, 0.25 if wide else 0.2, log=True),
+            "n_estimators": trial.suggest_int("n_estimators", 80, 220, step=20),
+            "max_depth": trial.suggest_int("max_depth", 3, 12),
+            "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 3),
         }
     if model_name in {"HistGradientBoostingClassifier", "HistGradientBoostingRegressor"}:
         return {
-            "max_depth": trial.suggest_int("max_depth", 2 if wide else 3, 10 if wide else 8),
-            "learning_rate": trial.suggest_float("learning_rate", 0.02 if wide else 0.03, 0.25 if wide else 0.2, log=True),
+            "max_depth": trial.suggest_int("max_depth", 3, 8),
+            "learning_rate": trial.suggest_float("learning_rate", 0.03, 0.2, log=True),
         }
     if model_name in {"XGBClassifier", "XGBRegressor"}:
-        params: dict[str, Any] = {
-            "n_estimators": trial.suggest_int("n_estimators", 80, 260 if wide else 220, step=20),
-            "max_depth": trial.suggest_int("max_depth", 2, 9 if wide else 7),
-            "learning_rate": trial.suggest_float("learning_rate", 0.015 if wide else 0.03, 0.3 if wide else 0.2, log=True),
+        return {
+            "n_estimators": trial.suggest_int("n_estimators", 80, 220, step=20),
+            "max_depth": trial.suggest_int("max_depth", 2, 7),
+            "learning_rate": trial.suggest_float("learning_rate", 0.03, 0.2, log=True),
         }
-        if wide:
-            params["subsample"] = trial.suggest_float("subsample", 0.7, 1.0)
-        return params
     return {}
 
 
@@ -70,65 +49,6 @@ def _extract_fitted_model(pipe):
     return pipe.named_steps["model"] if hasattr(pipe, "named_steps") and "model" in pipe.named_steps else pipe
 
 
-def _evaluate_stacking_candidate(
-    X_train: pd.DataFrame,
-    y_arr: np.ndarray,
-    problem_type: str,
-    target_metric: str,
-    higher_is_better: bool,
-    tuned_entries: list[dict[str, Any]],
-    benchmark_board: list[dict[str, Any]],
-    balance_strategy: str,
-    cv,
-    scorer: str,
-    negate: bool,
-    seed: int,
-    cleaning_plan: Optional[dict[str, Any]],
-    scale_pos_weight: float,
-) -> Optional[dict[str, Any]]:
-    """Build and CV-score a fold-safe OOF StackingEnsemble from up to 3 top distinct models."""
-    merged = sorted(benchmark_board + tuned_entries, key=lambda r: r["cv_score"], reverse=higher_is_better)
-    specs: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
-    for row in merged:
-        m = row["model_name"]
-        if row.get("benchmark_only") or m == "StackingEnsemble" or m in seen_names:
-            continue
-        seen_names.add(m)
-        specs.append({"model_name": m, "params": dict(row.get("params") or {})})
-        if len(specs) >= 3:
-            break
-    if len(specs) < 2 or len(X_train) < 30:
-        return None
-    try:
-        stack_params = {"stack_base_specs": specs}
-        stack_pipe = model_agent.build_fold_pipeline(
-            "StackingEnsemble",
-            problem_type,
-            balance_strategy=balance_strategy,
-            params=stack_params,
-            seed=seed,
-            cleaning_plan=cleaning_plan,
-            scale_pos_weight=scale_pos_weight,
-            smote_k=model_agent.fold_smote_k(y_arr, cv.get_n_splits()) if problem_type == "classification" else 5,
-        )
-        score = float(cross_val_score(stack_pipe, X_train, y_arr, cv=cv, scoring=scorer).mean())
-        if negate:
-            score = -score
-        return {
-            "entry_id": "StackingEnsemble::stacking_oof::0",
-            "model_name": "StackingEnsemble",
-            "stage": "stacking_oof",
-            "cv_score": round(score, 4),
-            "metric": target_metric,
-            "higher_is_better": higher_is_better,
-            "benchmark_only": False,
-            "params": stack_params,
-        }
-    except Exception:
-        return None
-
-
 def tune_and_select(
     X_train: pd.DataFrame,
     y_train: Optional[pd.Series],
@@ -142,10 +62,8 @@ def tune_and_select(
     seed: int = 42,
     cleaning_plan: Optional[dict[str, Any]] = None,
     cv_seed: int = 42,
-    search_mode: str = "standard",
-    enable_stacking: bool = False,
 ) -> dict[str, Any]:
-    """Tune top CV models with Optuna on X_train only (fold-local prep), optionally stack OOF bases, and fit winner."""
+    """Tune top CV models with Optuna on X_train only (fold-local prep) and fit winner."""
     import optuna
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
@@ -227,7 +145,7 @@ def tune_and_select(
     scorer, negate = model_agent._sklearn_scorer(target_metric, n_classes)
     to_tune: list[str] = []
     for row in benchmark_board:
-        if not row.get("benchmark_only") and row["model_name"] != "StackingEnsemble" and row["model_name"] not in to_tune:
+        if not row.get("benchmark_only") and row["model_name"] not in to_tune:
             to_tune.append(row["model_name"])
         if len(to_tune) >= top_k:
             break
@@ -238,7 +156,7 @@ def tune_and_select(
         study = optuna.create_study(direction=direction, sampler=optuna.samplers.TPESampler(seed=seed))
 
         def objective(trial, m_name: str = name) -> float:
-            params = _suggest_params(trial, m_name, search_mode=search_mode)
+            params = _suggest_params(trial, m_name)
             pipe = model_agent.build_fold_pipeline(
                 m_name, problem_type, balance_strategy=balance_strategy, params=params,
                 seed=seed, cleaning_plan=cleaning_plan, scale_pos_weight=spw, smote_k=smote_k,
@@ -257,14 +175,6 @@ def tune_and_select(
             "benchmark_only": False,
             "params": dict(study.best_params),
         })
-
-    if enable_stacking:
-        stack_entry = _evaluate_stacking_candidate(
-            X_train, y_arr, problem_type, target_metric, higher_is_better,
-            tuned_entries, benchmark_board, balance_strategy, cv, scorer, negate, seed, cleaning_plan, spw,
-        )
-        if stack_entry:
-            tuned_entries.append(stack_entry)
 
     leaderboard = sorted(benchmark_board + tuned_entries, key=lambda r: r["cv_score"], reverse=higher_is_better)
     selectable = [r for r in leaderboard if not r.get("benchmark_only")]

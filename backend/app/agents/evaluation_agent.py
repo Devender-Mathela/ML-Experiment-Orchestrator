@@ -70,9 +70,6 @@ def next_retry_config(
             "n_trials": bounded(n_trials + 6),
             "top_k": 3,
             "balance_strategy": balance_strategy,
-            "search_mode": "wide",
-            "include_extended": True,
-            "enable_stacking": True,
         }
     if retry_count == 1 and problem_type == "classification":
         if locked_no_smote:
@@ -83,17 +80,11 @@ def next_retry_config(
             "n_trials": bounded(n_trials + 8),
             "top_k": 3,
             "balance_strategy": alt_balance,
-            "search_mode": "wide",
-            "include_extended": True,
-            "enable_stacking": True,
         }
     return {
         "n_trials": bounded(n_trials + 12),
         "top_k": 4,
         "balance_strategy": balance_strategy,
-        "search_mode": "wide",
-        "include_extended": True,
-        "enable_stacking": True,
     }
 
 
@@ -182,7 +173,7 @@ def evaluate_oof_validation(
             val_feats.append(pd.DataFrame(X_va_t))
             val_labels.append(lbls)
         sil = float(np.mean(fold_sils)) if fold_sils else 0.0
-        all_t = pd.concat(val_feats, ignore_index=True)
+        all_t = pd.concat(val_feats, ignore_index=True).fillna(0.0)
         all_l = np.concatenate(val_labels)
         sizes = {str(k): int(v) for k, v in pd.Series(all_l).value_counts().items()}
         if all_t.shape[1] >= 2:
@@ -266,7 +257,7 @@ def evaluate_on_test(
         sil = float(silhouette_score(X_t, labels)) if len(uniq) >= 2 and len(X_t) > len(uniq) else 0.0
         sizes = {str(k): int(v) for k, v in pd.Series(labels).value_counts().items()}
         if X_t.shape[1] >= 2:
-            coords = PCA(n_components=2, random_state=42).fit_transform(X_t)
+            coords = PCA(n_components=2, random_state=42).fit_transform(pd.DataFrame(X_t).fillna(0.0))
             fig = px.scatter(x=coords[:, 0], y=coords[:, 1], color=pd.Series(labels).astype(str),
                              title="Holdout Test Clusters (PCA 2D)", labels={"x": "PC1", "y": "PC2", "color": "Cluster"})
             charts["cluster_scatter"] = _fig_to_dict(fig)

@@ -6,44 +6,26 @@ import pandas as pd
 from langchain_core.tools import tool
 from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.ensemble import (
-    BaggingClassifier,
-    BaggingRegressor,
-    ExtraTreesClassifier,
-    ExtraTreesRegressor,
-    GradientBoostingClassifier,
-    GradientBoostingRegressor,
     HistGradientBoostingClassifier,
     HistGradientBoostingRegressor,
     RandomForestClassifier,
     RandomForestRegressor,
-    StackingClassifier,
-    StackingRegressor,
 )
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import silhouette_score
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
-from sklearn.naive_bayes import GaussianNB
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder
-from sklearn.tree import DecisionTreeClassifier
 
 from app.agents import feature_agent, llm_tools
 
 MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
     "LogisticRegression": {"family": "linear", "supports_class_weight": True, "benchmark_only": False},
-    "GaussianNB": {"family": "probabilistic", "supports_class_weight": False, "benchmark_only": False},
-    "BaggingClassifier": {"family": "bagging", "supports_class_weight": True, "benchmark_only": False},
     "RandomForestClassifier": {"family": "bagging", "supports_class_weight": True, "benchmark_only": False},
-    "ExtraTreesClassifier": {"family": "bagging", "supports_class_weight": True, "benchmark_only": False},
-    "GradientBoostingClassifier": {"family": "boosting", "supports_class_weight": False, "benchmark_only": False},
     "HistGradientBoostingClassifier": {"family": "boosting", "supports_class_weight": True, "benchmark_only": False},
     "XGBClassifier": {"family": "boosting", "supports_class_weight": True, "benchmark_only": False},
-    "StackingEnsemble": {"family": "stacking", "supports_class_weight": True, "benchmark_only": False},
     "Ridge": {"family": "linear", "supports_class_weight": False, "benchmark_only": False},
-    "BaggingRegressor": {"family": "bagging", "supports_class_weight": False, "benchmark_only": False},
     "RandomForestRegressor": {"family": "bagging", "supports_class_weight": False, "benchmark_only": False},
-    "ExtraTreesRegressor": {"family": "bagging", "supports_class_weight": False, "benchmark_only": False},
-    "GradientBoostingRegressor": {"family": "boosting", "supports_class_weight": False, "benchmark_only": False},
     "HistGradientBoostingRegressor": {"family": "boosting", "supports_class_weight": False, "benchmark_only": False},
     "XGBRegressor": {"family": "boosting", "supports_class_weight": False, "benchmark_only": False},
     "KMeans_k3": {"family": "clustering", "supports_class_weight": False, "benchmark_only": False},
@@ -112,34 +94,11 @@ def _sklearn_scorer(metric: str, n_classes: int) -> tuple[str, bool]:
     return ("f1" if n_classes == 2 else "f1_weighted"), False
 
 
-def candidate_names(problem_type: str, include_extended: bool = False) -> list[str]:
+def candidate_names(problem_type: str) -> list[str]:
     if problem_type == "classification":
-        core = ["LogisticRegression", "RandomForestClassifier", "HistGradientBoostingClassifier", "XGBClassifier"]
-        if not include_extended:
-            return core
-        return [
-            "LogisticRegression",
-            "GaussianNB",
-            "BaggingClassifier",
-            "RandomForestClassifier",
-            "ExtraTreesClassifier",
-            "GradientBoostingClassifier",
-            "HistGradientBoostingClassifier",
-            "XGBClassifier",
-        ]
+        return ["LogisticRegression", "RandomForestClassifier", "HistGradientBoostingClassifier", "XGBClassifier"]
     if problem_type == "regression":
-        core = ["Ridge", "RandomForestRegressor", "HistGradientBoostingRegressor", "XGBRegressor"]
-        if not include_extended:
-            return core
-        return [
-            "Ridge",
-            "BaggingRegressor",
-            "RandomForestRegressor",
-            "ExtraTreesRegressor",
-            "GradientBoostingRegressor",
-            "HistGradientBoostingRegressor",
-            "XGBRegressor",
-        ]
+        return ["Ridge", "RandomForestRegressor", "HistGradientBoostingRegressor", "XGBRegressor"]
     return ["KMeans_k3", "KMeans_k2", "KMeans_k4", "KMeans_k5", "Agglomerative_k3"]
 
 
@@ -167,72 +126,16 @@ def make_estimator(
     params: Optional[dict[str, Any]] = None,
     seed: int = 42,
     scale_pos_weight: Optional[float] = None,
-    cleaning_plan: Optional[dict[str, Any]] = None,
-    smote_k: int = 5,
 ):
-    """Instantiate an sklearn / XGBoost / Stacking estimator by name with verified per-estimator support."""
+    """Instantiate an sklearn or XGBoost estimator by name with verified per-estimator support."""
     p = dict(params or {})
     cw = "balanced" if balance_strategy == "class_weight" else None
-
-    if model_name == "StackingEnsemble":
-        base_specs = p.pop("stack_base_specs", None) or []
-        outer_min = smote_k + 1
-        inner_k = max(1, min(smote_k, (outer_min - ((outer_min + 2) // 3)) - 1))
-        base_estimators = [
-            (
-                f"base_{i}_{spec['model_name']}",
-                build_fold_pipeline(
-                    spec["model_name"],
-                    problem_type,
-                    balance_strategy=balance_strategy,
-                    params=spec.get("params"),
-                    seed=seed,
-                    cleaning_plan=cleaning_plan,
-                    scale_pos_weight=scale_pos_weight,
-                    smote_k=inner_k,
-                ),
-            )
-            for i, spec in enumerate(base_specs)
-        ]
-        if problem_type == "classification":
-            return StackingClassifier(
-                estimators=base_estimators,
-                final_estimator=LogisticRegression(class_weight=cw, max_iter=1000, random_state=seed),
-                cv=3,
-                n_jobs=1,
-            )
-        return StackingRegressor(
-            estimators=base_estimators,
-            final_estimator=Ridge(random_state=seed),
-            cv=3,
-            n_jobs=1,
-        )
 
     if problem_type == "classification":
         if model_name == "LogisticRegression":
             return LogisticRegression(class_weight=cw, max_iter=1000, random_state=seed, **p)
-        if model_name == "GaussianNB":
-            return GaussianNB(**p)
-        if model_name == "BaggingClassifier":
-            base_tree = DecisionTreeClassifier(class_weight=cw, random_state=seed)
-            return BaggingClassifier(
-                estimator=base_tree,
-                n_estimators=p.pop("n_estimators", 50),
-                random_state=seed,
-                **p,
-            )
         if model_name == "RandomForestClassifier":
             return RandomForestClassifier(n_estimators=p.pop("n_estimators", 150), class_weight=cw, random_state=seed, **p)
-        if model_name == "ExtraTreesClassifier":
-            return ExtraTreesClassifier(n_estimators=p.pop("n_estimators", 150), class_weight=cw, random_state=seed, **p)
-        if model_name == "GradientBoostingClassifier":
-            return GradientBoostingClassifier(
-                n_estimators=p.pop("n_estimators", 120),
-                max_depth=p.pop("max_depth", 3),
-                learning_rate=p.pop("learning_rate", 0.1),
-                random_state=seed,
-                **p,
-            )
         if model_name == "HistGradientBoostingClassifier":
             return HistGradientBoostingClassifier(class_weight=cw, random_state=seed, **p)
         if model_name == "XGBClassifier":
@@ -251,20 +154,8 @@ def make_estimator(
     if problem_type == "regression":
         if model_name == "Ridge":
             return Ridge(random_state=seed, **p)
-        if model_name == "BaggingRegressor":
-            return BaggingRegressor(n_estimators=p.pop("n_estimators", 50), random_state=seed, **p)
         if model_name == "RandomForestRegressor":
             return RandomForestRegressor(n_estimators=p.pop("n_estimators", 150), random_state=seed, **p)
-        if model_name == "ExtraTreesRegressor":
-            return ExtraTreesRegressor(n_estimators=p.pop("n_estimators", 150), random_state=seed, **p)
-        if model_name == "GradientBoostingRegressor":
-            return GradientBoostingRegressor(
-                n_estimators=p.pop("n_estimators", 120),
-                max_depth=p.pop("max_depth", 3),
-                learning_rate=p.pop("learning_rate", 0.1),
-                random_state=seed,
-                **p,
-            )
         if model_name == "HistGradientBoostingRegressor":
             return HistGradientBoostingRegressor(random_state=seed, **p)
         if model_name == "XGBRegressor":
@@ -305,11 +196,6 @@ def build_fold_pipeline(
     smote_k: int = 5,
 ):
     """Wrap preprocessing (when cleaning_plan is given), fold-local SMOTE, and estimator in one Pipeline."""
-    if model_name == "StackingEnsemble":
-        return make_estimator(
-            model_name, problem_type, balance_strategy=balance_strategy, params=params,
-            seed=seed, scale_pos_weight=scale_pos_weight, cleaning_plan=cleaning_plan, smote_k=smote_k,
-        )
     est = make_estimator(
         model_name, problem_type, balance_strategy=balance_strategy, params=params,
         seed=seed, scale_pos_weight=scale_pos_weight,
@@ -377,15 +263,14 @@ def benchmark_models(
     selected_models: Optional[list[str]] = None,
     cleaning_plan: Optional[dict[str, Any]] = None,
     cv_seed: int = 42,
-    include_extended: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Run baseline + candidate models strictly on X_train with fold-local preprocessing. Never touches X_test."""
     _, higher_is_better = choose_target_metric(problem_type, override=target_metric)
     entries: list[dict[str, Any]] = []
-    full_pool = candidate_names(problem_type, include_extended=True)
-    allowed = [m for m in full_pool if m in selected_models] if selected_models else candidate_names(problem_type, include_extended=include_extended)
+    full_pool = candidate_names(problem_type)
+    allowed = [m for m in full_pool if m in selected_models] if selected_models else full_pool
     if not allowed:
-        allowed = candidate_names(problem_type, include_extended=include_extended)
+        allowed = full_pool
 
     if problem_type == "clustering":
         for idx, name in enumerate(allowed):
@@ -498,7 +383,7 @@ def _fallback_phase2_feedback(
         elif "smote" in t:
             out["balance_strategy"] = "smote"
 
-    cand = [m for m in candidate_names(problem_type, include_extended=True) if m.lower() in t]
+    cand = [m for m in candidate_names(problem_type) if m.lower() in t]
     if cand:
         out["selected_models"] = cand
     return out
@@ -523,7 +408,7 @@ def interpret_phase2_feedback(
     if llm is None or not hasattr(llm, "bind_tools"):
         return _fallback_phase2_feedback(problem_type, fb, leaderboard)
 
-    candidates = candidate_names(problem_type, include_extended=True)
+    candidates = candidate_names(problem_type)
     board_names = [r["model_name"] for r in leaderboard]
     state_box: dict[str, Any] = {"action": None, "retrain_touched": False}
     reasons: list[str] = []

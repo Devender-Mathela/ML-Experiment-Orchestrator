@@ -32,10 +32,8 @@ def _sync_legacy_plan(state: RunState) -> None:
     ptype = state.problem_type or "classification"
     cands = [
         {"name": m, **model_agent.MODEL_CAPABILITIES.get(m, {"family": "other", "supports_class_weight": False, "benchmark_only": False})}
-        for m in model_agent.candidate_names(ptype, include_extended=True)
+        for m in model_agent.candidate_names(ptype)
     ]
-    if ptype in {"classification", "regression"}:
-        cands.append({"name": "StackingEnsemble", **model_agent.MODEL_CAPABILITIES["StackingEnsemble"]})
     state.plan = {
         "problem_type": state.problem_type,
         "profile": state.quality_report.get("profile", {}),

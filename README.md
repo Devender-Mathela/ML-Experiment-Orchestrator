@@ -16,7 +16,7 @@ Everything is selected on the training data with cross-validation. The test set 
 - **3 Human-in-the-Loop Checkpoints:**
   1. **Pre-Transform Plan Review (`waiting_approval`):** Review quality score, Plotly EDA, `ydata-profiling` HTML, canonical text lists, and cleaning plan. Submit natural-language feedback or typed overrides, or approve directly.
   2. **Post-Cleaning Handoff (`done`):** Inspect before/after diff, train/test split counts, and downloadable Phase 1B preview exports (`X_train_ready`, `X_test_ready`, `prep_pipeline`, `run_log`), then launch Phase 2.
-  3. **Model Review & Packaging Gate (`waiting_deploy_approval` -> `packaged`):** Inspect the CV leaderboard, Validation OOF metrics/charts, and SHAP drivers; request changes via LLM tool-calling or manually pick a leaderboard candidate before locking the model, running final untouched holdout evaluation once, and packaging `full_model.joblib` for local inference.
+  3. **Model Review & Packaging Gate (`waiting_deploy_approval` -> `packaged`):** Inspect the CV leaderboard, Validation OOF metrics/charts, and SHAP drivers; request changes or manually pick a leaderboard candidate before locking the model, running final untouched holdout evaluation once, and packaging `full_model.joblib` for local inference.
 - **Durable Postgres / Supabase Checkpoints & Artifacts:** Run states, LangGraph checkpoints (`PostgresSaver`), portable artifact blobs (`orchestrator_artifacts`), and job/event timelines (`orchestrator_jobs`, `orchestrator_events`) survive container restarts.
 
 ---

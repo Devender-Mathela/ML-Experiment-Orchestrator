@@ -69,9 +69,6 @@ class OrchestratorState(TypedDict, total=False):
     phase2_diff: list[dict[str, Any]]
     cur_balance: str
     cur_trials: int
-    search_mode: str
-    include_extended: bool
-    enable_stacking: bool
     locked_no_smote: bool
 
     benchmark_board: list[dict[str, Any]]
@@ -400,9 +397,6 @@ def phase2_plan_node(state: OrchestratorState) -> dict[str, Any]:
         "cur_trials": n_trials,
         "top_k": top_k,
         "cur_balance": bal,
-        "search_mode": "standard",
-        "include_extended": False,
-        "enable_stacking": True,
         "locked_no_smote": locked_no_smote,
         "evaluation_mode": eval_mode,
         "best_round_score": None,
@@ -420,7 +414,6 @@ def benchmark_node(state: OrchestratorState) -> dict[str, Any]:
         balance_strategy=state.get("cur_balance", "none"), seed=seed,
         selected_models=state.get("selected_models") or None,
         cleaning_plan=state.get("cleaning_plan"), cv_seed=42,
-        include_extended=bool(state.get("include_extended", False)),
     )
     return {"benchmark_board": board, "higher_is_better": hib}
 
@@ -430,9 +423,6 @@ def tune_node(state: OrchestratorState) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     X_train, y_train = _split_df_xy(state, "train_raw")
     seed = 42 + int(state.get("retry_count", 0))
-    sel = list(state.get("selected_models") or [])
-    stack_on = bool(state.get("enable_stacking", True)) and (not sel or "StackingEnsemble" in sel)
-
     res = tuning_agent.tune_and_select(
         X_train, y_train, state["problem_type"], state["target_metric"], state["benchmark_board"],
         balance_strategy=state.get("cur_balance", "none"),
@@ -441,8 +431,6 @@ def tune_node(state: OrchestratorState) -> dict[str, Any]:
         seed=seed,
         cleaning_plan=state.get("cleaning_plan"),
         cv_seed=42,
-        search_mode=state.get("search_mode", "standard"),
-        enable_stacking=stack_on,
     )
     round_model = out_dir / "round_model.joblib"
     round_bundle = out_dir / "round_bundle.joblib"
@@ -534,16 +522,13 @@ def retry_adjust_node(state: OrchestratorState) -> dict[str, Any]:
     )
     events = _append_event(
         state, "retry",
-        f"Validation score below target; adaptive retry {r_idx + 1}/3 (wide search, extended models + OOF stacking)"
+        f"Validation score below target; adaptive retry {r_idx + 1}/3"
     )
     return {
         "retry_count": r_idx + 1,
         "cur_balance": cfg["balance_strategy"],
         "cur_trials": cfg["n_trials"],
         "top_k": cfg["top_k"],
-        "search_mode": cfg.get("search_mode", "wide"),
-        "include_extended": bool(cfg.get("include_extended", True)),
-        "enable_stacking": bool(cfg.get("enable_stacking", True)),
         "events": events,
     }
 
