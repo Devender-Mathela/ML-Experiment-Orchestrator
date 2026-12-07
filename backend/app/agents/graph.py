@@ -305,7 +305,7 @@ def evaluate_node(state: OrchestratorState) -> dict[str, Any]:
         "val_metrics": snapshot["val_metrics"],
         "val_charts": snapshot["val_charts"],
         "eval_charts": snapshot["val_charts"],
-        "test_metrics": {} if not state.get("holdout_evaluated") else state.get("test_metrics", {}),
+        "test_metrics": {},
         "leaderboard": snapshot["leaderboard"],
         "best_model_name": snapshot["best_model_name"],
         "best_params": snapshot["best_params"],
@@ -408,6 +408,18 @@ def deploy_checkpoint(state: OrchestratorState) -> dict[str, Any]:
 
         note_reason = parsed.get("reasoning") or fb or "updated tuning settings"
         eval_mode = "exploratory" if state.get("holdout_evaluated") else state.get("evaluation_mode", "standard")
+        if sub_action == "advisory" and not (
+            resume.get("target_metric") or resume.get("target_threshold") is not None or resume.get("selected_models")
+        ):
+            web_res = list(parsed.get("web_research") or state.get("web_research") or [])
+            events = _append_event(state, "advisory", note_reason, status="waiting")
+            return {
+                "deploy_action": "advisory",
+                "revision_notes": notes,
+                "reasoning": note_reason,
+                "web_research": web_res,
+                "events": events,
+            }
         if sub_action == "select_model" and parsed.get("picked_entry_id"):
             picked = parsed["picked_entry_id"]
             events = _append_event(state, "model_select", f"Switched validation candidate to {picked}: {note_reason}")
@@ -438,6 +450,10 @@ def deploy_checkpoint(state: OrchestratorState) -> dict[str, Any]:
             if old_v != new_v:
                 diff.append({"field": field, "before": old_v, "after": new_v})
 
+        diff_summary = ", ".join(f"{d['field']}={d['after']}" for d in diff)
+        if not parsed.get("reasoning"):
+            note_reason = f"Retraining ({diff_summary})" if diff_summary else (fb or "Retraining with updated tuning settings")
+
         events = _append_event(state, "train_revision", f"Retraining on validation folds: {note_reason}")
         return {
             "deploy_action": "revise",
@@ -453,6 +469,11 @@ def deploy_checkpoint(state: OrchestratorState) -> dict[str, Any]:
             "events": events,
         }
     return {"deploy_action": "approve"}
+
+
+def advisory_node(state: OrchestratorState) -> dict[str, Any]:
+    """Pause again cleanly after recording Tavily advisory guidance for unsupported feedback."""
+    return {"status": "packaged" if state.get("packaged") else "waiting_deploy_approval"}
 
 
 def select_model_node(state: OrchestratorState) -> dict[str, Any]:
@@ -651,6 +672,8 @@ def _route_after_evaluate(state: OrchestratorState) -> str:
 
 def _route_after_deploy_checkpoint(state: OrchestratorState) -> str:
     act = state.get("deploy_action")
+    if act == "advisory":
+        return "advisory"
     if act == "revise":
         return "ml_plan"
     if act == "select_model":
@@ -671,6 +694,7 @@ def build_orchestrator_graph(checkpointer=None):
     builder.add_node("retry_adjust", retry_adjust_node)
     builder.add_node("insights", insights_node)
     builder.add_node("deploy_checkpoint", deploy_checkpoint)
+    builder.add_node("advisory", advisory_node)
     builder.add_node("select_model", select_model_node)
     builder.add_node("deploy_package", deploy_package_node)
 
@@ -686,8 +710,9 @@ def build_orchestrator_graph(checkpointer=None):
     builder.add_conditional_edges(
         "deploy_checkpoint",
         _route_after_deploy_checkpoint,
-        {"ml_plan": "ml_plan", "select_model": "select_model", "deploy_package": "deploy_package"},
+        {"advisory": "advisory", "ml_plan": "ml_plan", "select_model": "select_model", "deploy_package": "deploy_package"},
     )
+    builder.add_edge("advisory", "deploy_checkpoint")
     builder.add_edge("select_model", "insights")
     builder.add_edge("deploy_package", END)
 

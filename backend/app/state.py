@@ -8,6 +8,7 @@ import pandas as pd
 @dataclass
 class RunState:
     run_id: str
+    client_id: Optional[str] = None
     target: Optional[str] = None
     goal: str = ""
     problem_type: Optional[str] = None          # classification | regression | clustering
@@ -70,6 +71,7 @@ class RunState:
         """Return JSON-safe state for the API (excludes the raw DataFrame)."""
         return {
             "run_id": self.run_id,
+            "client_id": self.client_id,
             "target": self.target,
             "goal": self.goal,
             "problem_type": self.problem_type,

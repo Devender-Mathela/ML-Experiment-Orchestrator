@@ -58,12 +58,15 @@ def test_blocker1_zero_test_leakage_and_once_only_holdout_with_exploratory_flag(
     assert "f1" in packaged["test_metrics"]
     assert holdout_calls == 1
 
-    # Post-holdout retrain must mark evaluation_mode='exploratory'
+    # Post-holdout retrain must mark evaluation_mode='exploratory', clear stale test_metrics, and record reasoning
     rerun = client.post(
         f"/api/runs/{rid}/deploy-request-changes",
         json={"feedback": "Run 4 trials", "n_trials": 4},
     ).json()
     assert rerun["evaluation_mode"] == "exploratory"
+    assert rerun["status"] == "waiting_deploy_approval"
+    assert rerun["test_metrics"] == {}
+    assert rerun["reasoning"]
 
 
 def test_blocker2_fold_local_preprocessing_and_tiny_class_guard():

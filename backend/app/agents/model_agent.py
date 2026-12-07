@@ -283,6 +283,24 @@ def benchmark_models(
     return entries, higher_is_better
 
 
+def _tavily_advisory(problem_type: str, feedback: str) -> dict[str, Any]:
+    """Use Tavily web search as a read-only advisory fallback when feedback matches no orchestrator action."""
+    candidates = ", ".join(candidate_names(problem_type))
+    results = llm_tools.search_web_tavily(f"{problem_type} tabular ML {feedback[:140]}", max_results=2)
+    if results:
+        tips = "; ".join(f"{r['title']}: {r['content'][:160]}" for r in results)
+        msg = (
+            f"No direct orchestrator setting changed. Tavily guidance: {tips} "
+            f"(Supported models: {candidates}. Specify a metric, trial count, or candidate name to retrain.)"
+        )
+    else:
+        msg = (
+            f"No actionable change detected from '{feedback}'. "
+            f"Supported controls: target metric, trial count (e.g. '20 trials'), candidate models ({candidates}), or pick a leaderboard row."
+        )
+    return {"action": "advisory", "reasoning": msg, "web_research": results}
+
+
 def _fallback_phase2_feedback(
     problem_type: str,
     feedback: str,
@@ -302,29 +320,53 @@ def _fallback_phase2_feedback(
         chosen = (tuned or mentioned_rows)[0]
         return {"action": "select_model", "picked_entry_id": chosen.get("entry_id"), "reasoning": f"Selected {chosen.get('model_name')} from leaderboard."}
 
+    matched = False
     if problem_type == "classification":
         if re.search(r"\broc[-_ ]?auc\b|\bauc\b", t):
             out["target_metric"] = "roc_auc"
+            matched = True
         elif re.search(r"\baccuracy\b", t):
             out["target_metric"] = "accuracy"
+            matched = True
         elif re.search(r"\bf1\b", t):
             out["target_metric"] = "f1"
+            matched = True
     elif problem_type == "regression":
         if re.search(r"\br2\b", t):
             out["target_metric"] = "r2"
+            matched = True
         elif re.search(r"\bmae\b", t):
             out["target_metric"] = "mae"
+            matched = True
         elif re.search(r"\brmse\b", t):
             out["target_metric"] = "rmse"
+            matched = True
 
     m_trials = re.search(r"\b(\d{1,3})\s*trials?\b", t)
     if m_trials:
         out["n_trials"] = max(2, min(100, int(m_trials.group(1))))
+        matched = True
 
     cand = [m for m in candidate_names(problem_type) if m.lower() in t]
     if cand:
         out["selected_models"] = cand
-    return out
+        matched = True
+
+    if matched or wants_retrain:
+        changes = []
+        if "target_metric" in out:
+            changes.append(f"metric={out['target_metric']}")
+        if "n_trials" in out:
+            changes.append(f"trials={out['n_trials']}")
+        if "selected_models" in out:
+            changes.append(f"models={', '.join(out['selected_models'])}")
+        out["reasoning"] = (
+            f"Applied feedback ({', '.join(changes)})."
+            if changes
+            else "Retraining with current settings on CV validation folds."
+        )
+        return out
+    return _tavily_advisory(problem_type, feedback)
 
 
 def interpret_phase2_feedback(
@@ -436,6 +478,8 @@ def interpret_phase2_feedback(
                 fn.invoke(call.get("args") or {})
         if not calls:
             return _fallback_phase2_feedback(problem_type, fb, leaderboard)
+        if not state_box.get("retrain_touched") and state_box.get("action") != "select_model":
+            return _tavily_advisory(problem_type, fb)
         if state_box.get("retrain_touched") or state_box.get("action") != "select_model":
             state_box["action"] = "revise"
         raw_content = getattr(msg, "content", "")

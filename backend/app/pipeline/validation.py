@@ -9,8 +9,10 @@ MIN_ROWS = 50
 MAX_FILE_MB = 50
 
 
-def validate_csv_bytes(raw: bytes, max_mb: int = MAX_FILE_MB) -> pd.DataFrame:
-    """Parse raw uploaded CSV bytes and reject empty, unreadable, header-only, or malformed files."""
+def validate_csv_bytes(raw: bytes, max_mb: int = MAX_FILE_MB, filename: str | None = None) -> pd.DataFrame:
+    """Parse raw uploaded CSV bytes and reject non-CSV, empty, unreadable, header-only, or malformed files."""
+    if filename and not filename.lower().strip().endswith(".csv"):
+        raise ValueError("Unsupported file type. Please upload a .csv file.")
     if not raw or not raw.strip():
         raise ValueError("Uploaded CSV file is empty.")
     if len(raw) > max_mb * 1024 * 1024:
@@ -84,6 +86,9 @@ def validate_before(df: pd.DataFrame, target: str | None = None, goal: str = "")
         raise ValueError("Dataset needs at least 2 columns.")
     if not df.columns.is_unique or any(str(c).strip() == "" for c in df.columns):
         raise ValueError("Column names must be non-empty and unique.")
+    empty_cols = [str(c) for c in df.columns if df[c].isna().all()]
+    if empty_cols:
+        raise ValueError(f"Column(s) {empty_cols} contain only missing values. Remove empty columns before uploading.")
 
     columns = {}
     if target:

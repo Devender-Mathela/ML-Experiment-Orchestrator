@@ -8,6 +8,21 @@ let currentInsights = null;
 const el = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+function getClientId() {
+  try {
+    let cid = localStorage.getItem("mlo_client_id");
+    if (!cid) {
+      cid = (typeof crypto !== "undefined" && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `usr_${Math.random().toString(36).slice(2)}_${Date.now()}`;
+      localStorage.setItem("mlo_client_id", cid);
+    }
+    return cid;
+  } catch (_) {
+    return "default_client";
+  }
+}
+
 function setStatusBadge(status) {
   const badge = el("status-badge");
   const label = status === "packaged" ? "packaged (local inference)" : status.replace(/_/g, " ");
@@ -69,7 +84,7 @@ function renderCandidateModels(containerId, models) {
   const items = models.map((m) => `
     <label class="inline-check">
       <input type="checkbox" class="model-check" value="${esc(m.name)}" checked />
-      <span>${esc(m.name)}${m.benchmark_only ? " (benchmark)" : ""}</span>
+      <span>${esc(m.name)}${m.benchmark_only ? " (benchmark only)" : ""}</span>
     </label>
   `).join("");
   box.innerHTML = `<span style="display:block;font-weight:600;margin-bottom:6px;">Candidate Models <small>(fold-local SimpleImputer + StandardScaler + OneHotEncoder)</small></span><div class="canonical-row">${items}</div>`;
@@ -80,23 +95,44 @@ function readSelectedModels(containerId) {
   return checks.length ? checks.map((c) => c.value) : null;
 }
 
+function formatMetricLabel(key) {
+  const labels = {
+    f1: "F1 Score",
+    roc_auc: "ROC-AUC",
+    accuracy: "Accuracy",
+    precision: "Precision",
+    recall: "Recall",
+    rmse: "RMSE",
+    mae: "MAE",
+    r2: "R2 Score",
+    silhouette: "Silhouette",
+    n_clusters: "Clusters",
+    eval_rows: "OOF Val Rows",
+    test_rows: "Holdout Rows",
+    train_score: "Train Score",
+    train_val_gap: "Train-Val Gap",
+    threshold: "Decision Cutoff",
+  };
+  return labels[key] || key.replace(/_/g, " ");
+}
+
 function renderSplitSummary(run) {
   const sec = el("handoff-section");
   const s = run.split_info || {};
   sec.classList.remove("hidden");
-  el("problem-pill").textContent = `Problem: ${run.problem_type || "unknown"}`;
+  el("problem-pill").textContent = `Task: ${run.problem_type || "unknown"}`;
 
   const cards = [
     ["Dataset Size", `${s.rows ?? "-"} rows x ${s.columns ?? "-"} cols`],
-    ["Train Split (CV Input)", `${s.train_rows ?? "-"} rows (${s.stratified ? "stratified" : "random"})`],
+    ["Train Split (CV Input)", `${s.train_rows ?? "-"} rows (${s.stratified ? "stratified 80%" : "random 80%"})`],
     ["Holdout Test Split", `${s.test_rows ?? "-"} rows (untouched until lock)`],
-    ["Fold-Local Prep", "Numeric: Median Impute + Scale | Categorical: Impute('missing') + OneHot"],
+    ["Fold-Local Preprocessing", "Numeric: Median Impute + Scale | Categorical: Impute + OneHot"],
   ];
   el("handoff-summary").innerHTML = cards
     .map(([t, b]) => `<div class="plan-card"><strong>${t}</strong><p>${esc(b)}</p></div>`)
     .join("");
 
-  const links = [["train_raw", "train_raw.csv"], ["test_raw", "test_raw.csv"]]
+  const links = [["train_raw", "Download train_raw.csv"], ["test_raw", "Download test_raw.csv"]]
     .filter(([k]) => run.artifacts?.[k])
     .map(([k, lbl]) => `<a class="btn-link" href="${API_BASE}/api/runs/${run.run_id}/download/${k}" target="_blank" rel="noopener">${lbl}</a>`);
   el("download-links").innerHTML = links.join("");
@@ -125,32 +161,35 @@ function renderLeaderboardAndReview(run, insights) {
 
   const modeTag = run.evaluation_mode === "exploratory" ? " · exploratory" : "";
   el("mlflow-pill").textContent = `Winner: ${run.best_model_name || "-"} (Retries: ${run.retry_count ?? 0}${modeTag})`;
-  const activeMap = (run.holdout_evaluated && run.test_metrics && Object.keys(run.test_metrics).length)
-    ? run.test_metrics
-    : (run.val_metrics || {});
+  const hasHoldout = run.status === "packaged" && Boolean(run.holdout_evaluated && run.test_metrics && Object.keys(run.test_metrics).length);
+  const activeMap = hasHoldout ? run.test_metrics : (run.val_metrics || {});
 
-  el("eval-scope-note").textContent = run.holdout_evaluated
-    ? `Final Holdout Test Metrics (test_raw scored once after approval) — mode: ${run.evaluation_mode || "standard"}.`
-    : "Validation OOF Metrics ONLY (cross-validation on train_raw — test_raw remains untouched until approval).";
+  const scopeEl = el("eval-scope-note");
+  scopeEl.className = "banner-scope" + (hasHoldout ? " holdout" : "");
+  scopeEl.textContent = hasHoldout
+    ? `Final Holdout Test Metrics (test_raw evaluated once after human lock) — mode: ${run.evaluation_mode || "standard"}.`
+    : "Validation Scope: Out-of-Fold CV metrics on train_raw ONLY (holdout test_raw remains untouched until you click Approve).";
 
   const metricEntries = [];
   if (activeMap && typeof activeMap === "object") {
     Object.entries(activeMap).forEach(([k, v]) => {
-      if (v !== null && typeof v !== "object") metricEntries.push([k, v]);
+      if (v !== null && typeof v !== "object" && k !== "evaluation_scope") metricEntries.push([k, v]);
     });
   }
   el("test-metrics-grid").innerHTML = metricEntries
-    .map(([k, v]) => `<div class="stat-card"><div class="stat-label">${esc(k)}</div><div class="stat-val">${esc(v)}</div></div>`)
+    .map(([k, v]) => `<div class="stat-card"><div class="stat-label">${esc(formatMetricLabel(k))}</div><div class="stat-val">${esc(v)}</div></div>`)
     .join("");
 
+  const activeParamsJson = JSON.stringify(run.best_params || {});
   const rows = (run.leaderboard || []).map((r, i) => {
-    const isActive = r.model_name === run.best_model_name;
+    const isActive = r.model_name === run.best_model_name && JSON.stringify(r.params || {}) === activeParamsJson;
+    const stageClass = r.stage === "optuna_tuned" ? "stage-tag tuned" : "stage-tag";
     const actionBtn = r.benchmark_only
       ? `<span class="hint">Benchmark-Only</span>`
       : `<button type="button" class="btn btn-secondary select-model-btn" data-entry-id="${esc(r.entry_id || "")}" ${isActive ? "disabled" : ""}>${isActive ? "Selected" : "Select"}</button>`;
-    return `<tr><td>${i + 1}</td><td>${esc(r.model_name)}</td><td>${esc(r.stage)}</td><td>${r.cv_score}</td><td><code>${esc(JSON.stringify(r.params || {}))}</code></td><td>${actionBtn}</td></tr>`;
+    return `<tr class="${isActive ? "row-active" : ""}"><td>${i + 1}</td><td><strong>${esc(r.model_name)}</strong></td><td><span class="${stageClass}">${esc(r.stage)}</span></td><td><strong>${r.cv_score}</strong></td><td><code>${esc(JSON.stringify(r.params || {}))}</code></td><td>${actionBtn}</td></tr>`;
   }).join("");
-  el("leaderboard-table").innerHTML = `<table><tr><th>#</th><th>Model</th><th>Stage</th><th>CV (${esc(run.target_metric)})</th><th>Params</th><th>Action</th></tr>${rows}</table>`;
+  el("leaderboard-table").innerHTML = `<table><tr><th>#</th><th>Model</th><th>Stage</th><th>CV (${esc(run.target_metric)})</th><th>Hyperparameters</th><th>Action</th></tr>${rows}</table>`;
   el("leaderboard-table").querySelectorAll(".select-model-btn").forEach((btn) =>
     btn.addEventListener("click", async () => {
       await postAction(
@@ -158,7 +197,7 @@ function renderLeaderboardAndReview(run, insights) {
         { entry_id: btn.dataset.entryId },
         btn,
         "Selecting...",
-        (updated) => `Switched candidate to ${updated.best_model_name} (Validation OOF updated).`,
+        (updated) => `Switched candidate to ${updated.best_model_name} (Validation OOF metrics & SHAP updated).`,
         "deploy-status"
       );
     })
@@ -196,7 +235,7 @@ function renderLeaderboardAndReview(run, insights) {
   el("deploy-revise-btn").disabled = false;
   el("deployed-box").classList.toggle("hidden", !isPackaged);
   if (isPackaged) {
-    const dlLinks = [["full_model", "Download full_model.joblib"], ["run_log", "run_log.json"]]
+    const dlLinks = [["full_model", "Download full_model.joblib"], ["run_log", "Download run_log.json"]]
       .filter(([k]) => run.artifacts?.[k])
       .map(([k, lbl]) => `<a class="btn-link" href="${API_BASE}/api/runs/${run.run_id}/download/${k}" target="_blank" rel="noopener">${lbl}</a>`);
     el("full-model-download").innerHTML = dlLinks.join("");
@@ -247,6 +286,11 @@ async function resolveJobIfQueued(initialData) {
   try {
     while (true) {
       await new Promise((r) => setTimeout(r, 1000));
+      const rLive = await fetch(`${API_BASE}/api/runs/${initialData.run_id}`).catch(() => null);
+      if (rLive && rLive.ok) {
+        const liveRun = await rLive.json().catch(() => null);
+        if (liveRun && Array.isArray(liveRun.events)) renderEvents(liveRun.events);
+      }
       const jRes = await fetch(`${API_BASE}/api/jobs/${initialData.job_id}`);
       if (jRes.ok) {
         const job = await jRes.json();
@@ -266,6 +310,18 @@ el("upload-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const file = el("csv-file").files[0];
   if (!file) return;
+  if (file.name && !file.name.toLowerCase().endsWith(".csv")) {
+    showBanner("error-banner", "Unsupported file type. Please choose a .csv file.");
+    return;
+  }
+  if (file.size === 0) {
+    showBanner("error-banner", "Selected CSV file is empty.");
+    return;
+  }
+  if (file.size > 50 * 1024 * 1024) {
+    showBanner("error-banner", "File exceeds the 50 MB upload limit.");
+    return;
+  }
 
   const btn = el("start-btn");
   btn.disabled = true;
@@ -278,6 +334,7 @@ el("upload-form").addEventListener("submit", async (e) => {
   fd.append("file", file);
   fd.append("target", el("target-input").value.trim());
   fd.append("goal", el("goal-input").value.trim());
+  fd.append("client_id", getClientId());
 
   const url = `${API_BASE}/api/runs${asyncSuffix()}`;
   try {
@@ -311,7 +368,7 @@ async function postAction(url, body, btn, busyLabel, successMsg, statusId = "dep
   let ok = false;
   btn.disabled = true;
   btn.textContent = busyLabel;
-  showStatus(statusId, "");
+  showStatus(statusId, `${busyLabel} Please wait — progress is updating in the timeline above...`, false);
   try {
     const res = await fetch(url, {
       method: "POST",
@@ -345,7 +402,7 @@ async function refreshHistory() {
   const sel = el("history-select");
   if (!sel) return;
   try {
-    const res = await fetch(`${API_BASE}/api/runs`);
+    const res = await fetch(`${API_BASE}/api/runs?client_id=${encodeURIComponent(getClientId())}`);
     if (!res.ok) return;
     const rows = await res.json();
     sel.innerHTML = `<option value="">Recent runs (${rows.length})...</option>` +
@@ -412,9 +469,12 @@ el("deploy-revise-btn").addEventListener("click", async () => {
     { feedback: el("deploy-feedback").value.trim(), n_trials: 16 },
     el("deploy-revise-btn"),
     "Retraining...",
-    () => {
+    (updated) => {
       el("deploy-feedback").value = "";
-      return "Retrained with updated settings.";
+      const modeLabel = updated.evaluation_mode === "exploratory" ? " [Exploratory mode]" : "";
+      const notes = updated.revision_notes || [];
+      const lastNote = notes.length ? ` Feedback: "${notes[notes.length - 1]}" ->` : "";
+      return `${updated.reasoning || "Retrained with updated settings."}${lastNote} Now reviewing ${updated.best_model_name || "updated winner"} (Retries: ${updated.retry_count ?? 0})${modeLabel}.`.trim();
     },
     "deploy-status"
   );

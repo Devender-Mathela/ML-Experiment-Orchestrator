@@ -210,9 +210,9 @@ def load_run(run_id: str, db_url: Optional[str] = None, out_dir: Optional[Path] 
         return None
 
     data = json.loads(row[0])
-    state = RunState(run_id=data["run_id"], target=data.get("target"), goal=data.get("goal", ""))
+    state = RunState(run_id=data["run_id"], client_id=data.get("client_id"), target=data.get("target"), goal=data.get("goal", ""))
     for field_name in (
-        "problem_type", "status", "plan", "revision_notes", "split_info",
+        "client_id", "problem_type", "status", "plan", "revision_notes", "split_info",
         "model_plan", "target_metric", "target_threshold",
         "leaderboard", "best_model_name", "best_params", "val_metrics",
         "test_metrics", "holdout_evaluated", "evaluation_mode", "retry_count",
@@ -235,11 +235,12 @@ def load_run(run_id: str, db_url: Optional[str] = None, out_dir: Optional[Path] 
     return state
 
 
-def list_runs(limit: int = 20, db_url: Optional[str] = None) -> list[dict[str, Any]]:
-    """Return recent run summaries from Postgres ordered newest-first."""
+def list_runs(limit: int = 20, db_url: Optional[str] = None, client_id: Optional[str] = None) -> list[dict[str, Any]]:
+    """Return recent run summaries from Postgres ordered newest-first (optionally scoped by client_id)."""
     eng = _get_engine(db_url)
     if eng is None:
         return []
+    fetch_limit = max(limit * 5, 100) if client_id else limit
     with eng.connect() as conn:
         rows = conn.execute(
             select(
@@ -249,21 +250,31 @@ def list_runs(limit: int = 20, db_url: Optional[str] = None) -> list[dict[str, A
                 _RUNS_TABLE.c.goal,
                 _RUNS_TABLE.c.target,
                 _RUNS_TABLE.c.updated_at,
+                _RUNS_TABLE.c.state_json,
             )
             .order_by(_RUNS_TABLE.c.updated_at.desc())
-            .limit(limit)
+            .limit(fetch_limit)
         ).all()
-    return [
-        {
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if client_id:
+            try:
+                owner = json.loads(r[6] or "{}").get("client_id")
+            except Exception:
+                owner = None
+            if owner != client_id:
+                continue
+        out.append({
             "run_id": r[0],
             "status": r[1],
             "problem_type": r[2],
             "goal": r[3],
             "target": r[4],
             "updated_at": r[5].isoformat() if r[5] else None,
-        }
-        for r in rows
-    ]
+        })
+        if len(out) >= limit:
+            break
+    return out
 
 
 def create_job(run_id: str, action: str, db_url: Optional[str] = None) -> dict[str, Any]:

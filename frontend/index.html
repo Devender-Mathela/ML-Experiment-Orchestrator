@@ -11,12 +11,32 @@
 </head>
 <body>
   <header class="topbar">
-    <div>
+    <div class="topbar-brand">
+      <span class="topbar-kicker">LangGraph + Scikit-Learn + Optuna + SHAP</span>
       <h1>ML Experiment Orchestrator</h1>
-      <p class="subtitle">Upload CSV &rarr; Train/Test Split &rarr; Fold-Local Prep &amp; CV Tuning &rarr; Approve Winner &rarr; Score Holdout Once &amp; Package</p>
+      <p class="subtitle">Leakage-Free Model Selection, Cross-Validated Tuning &amp; Single-Holdout Packaging</p>
     </div>
     <span id="status-badge" class="badge badge-idle">Idle</span>
   </header>
+
+  <section class="guarantees-bar" aria-label="Architecture guarantees">
+    <div class="guarantee-pill">
+      <strong>1. Split Before Preprocessing</strong>
+      <span>Raw holdout split stays untouched until approval</span>
+    </div>
+    <div class="guarantee-pill">
+      <strong>2. Fold-Local Pipelines</strong>
+      <span>Impute, scale &amp; encode fit strictly inside CV folds</span>
+    </div>
+    <div class="guarantee-pill">
+      <strong>3. Human Model Review</strong>
+      <span>Compare CV leaderboard, OOF charts &amp; SHAP drivers</span>
+    </div>
+    <div class="guarantee-pill">
+      <strong>4. Scored Once on Test</strong>
+      <span>Holdout evaluated once at lock, then packaged to joblib</span>
+    </div>
+  </section>
 
   <main class="container">
     <div id="server-status-banner" class="banner hidden"></div>
@@ -24,7 +44,7 @@
     <!-- 1. Upload & Split -->
     <section class="card">
       <div class="section-head">
-        <h2>1. Upload Dataset &amp; Goal</h2>
+        <h2><span class="step-num">1</span> Upload Dataset &amp; Experiment Goal</h2>
         <div class="history-bar">
           <select id="history-select" aria-label="Load previous run">
             <option value="">Recent runs...</option>
@@ -34,15 +54,15 @@
       </div>
       <form id="upload-form" class="upload-grid">
         <label class="field">
-          <span>CSV File</span>
+          <span>CSV Dataset</span>
           <input id="csv-file" type="file" accept=".csv" required />
         </label>
         <label class="field">
-          <span>Target Column <small>(leave blank for clustering)</small></span>
-          <input id="target-input" type="text" placeholder="e.g. churn" />
+          <span>Target Column <small>(blank = Clustering)</small></span>
+          <input id="target-input" type="text" placeholder="e.g. churn (or leave blank)" />
         </label>
         <label class="field field-wide">
-          <span>Goal</span>
+          <span>Experiment Goal <small>(metric keywords like F1, ROC-AUC, RMSE, R2 auto-detected)</small></span>
           <input id="goal-input" type="text" placeholder="e.g. Predict customer churn, metric = F1" />
         </label>
         <div class="actions-end">
@@ -53,16 +73,16 @@
       <div id="approved-banner" class="banner banner-success hidden"></div>
     </section>
 
-    <!-- 2. Pipeline Progress -->
+    <!-- 2. Live Pipeline Progress -->
     <section id="pipeline-section" class="card hidden">
-      <h2>2. Orchestrator Progress</h2>
+      <h2><span class="step-num">2</span> Live Execution Timeline</h2>
       <ol id="stepper" class="stepper">
-        <li data-step="validate">Validate &amp; Split</li>
-        <li data-step="train_plan">Benchmark &amp; Tune</li>
-        <li data-step="model_eval">CV Validation</li>
-        <li data-step="insights">SHAP &amp; Insights</li>
-        <li data-step="deploy_checkpoint">Human Approval</li>
-        <li data-step="packaged">Packaged</li>
+        <li data-step="validate">1. Validate &amp; Split</li>
+        <li data-step="train_plan">2. Benchmark &amp; Tune</li>
+        <li data-step="model_eval">3. CV Validation</li>
+        <li data-step="insights">4. SHAP &amp; Insights</li>
+        <li data-step="deploy_checkpoint">5. Human Approval</li>
+        <li data-step="packaged">6. Packaged</li>
       </ol>
       <ul id="events-log" class="events-log"></ul>
     </section>
@@ -70,12 +90,12 @@
     <!-- 3. Split Summary & Training Controls -->
     <section id="handoff-section" class="card hidden">
       <div class="section-head">
-        <h2>3. Split Summary &amp; Model Training</h2>
+        <h2><span class="step-num">3</span> Train / Holdout Split &amp; Tuning Configuration</h2>
         <span id="problem-pill" class="pill"></span>
       </div>
       <div id="handoff-summary" class="plan-grid"></div>
       <div class="download-block">
-        <strong>Split Artifacts</strong>
+        <strong>Split Datasets</strong>
         <div id="download-links" class="download-row"></div>
       </div>
       <div class="phase2-launch">
@@ -93,7 +113,7 @@
           </select>
         </label>
         <label class="field">
-          <span>Target Score <small>(validation retry cutoff)</small></span>
+          <span>Validation Retry Threshold <small>(optional)</small></span>
           <input id="train-threshold" type="number" step="0.05" placeholder="e.g. 0.70" />
         </label>
         <label class="field">
@@ -110,32 +130,32 @@
     <!-- 4. Leaderboard & Validation vs Holdout Evaluation -->
     <section id="leaderboard-section" class="card hidden">
       <div class="section-head">
-        <h2>4. Hyperparameter Leaderboard &amp; Evaluation</h2>
+        <h2><span class="step-num">4</span> Cross-Validation Leaderboard &amp; Metrics</h2>
         <span id="mlflow-pill" class="pill"></span>
       </div>
-      <p id="eval-scope-note" class="hint"></p>
+      <div id="eval-scope-note" class="banner-scope"></div>
       <div id="test-metrics-grid" class="stats-grid"></div>
-      <div id="leaderboard-table"></div>
+      <div id="leaderboard-table" class="table-wrap"></div>
     </section>
 
     <!-- 5. Evaluation Charts & SHAP Insights -->
     <section id="insights-section" class="card hidden">
       <div class="section-head">
-        <h2>5. Evaluation Charts, SHAP Drivers &amp; Insights</h2>
+        <h2><span class="step-num">5</span> Evaluation Charts, SHAP Drivers &amp; Summary</h2>
         <div class="tab-bar" id="eval-tabs"></div>
       </div>
       <div id="eval-chart" class="chart-box"></div>
       <pre id="insights-report" class="insights-box"></pre>
     </section>
 
-    <!-- 6. Model Approve Checkpoint & Local Packaging -->
+    <!-- 6. Model Approval Checkpoint & Local Inference -->
     <section id="deploy-section" class="card card-accent hidden">
-      <h2>6. Model Approval Checkpoint: Score Holdout Once &amp; Package</h2>
-      <p class="hint">Review CV leaderboard and SHAP insights, pick any candidate by row or retrain, then approve once to score the untouched holdout test set and package <code>full_model.joblib</code>.</p>
+      <h2><span class="step-num">6</span> Human Model Approval, Holdout Test &amp; Local Packaging</h2>
+      <p class="hint">Pick any leaderboard candidate row above, optionally request retraining, or approve the winner to score the untouched holdout test set <strong>once</strong> and export <code>full_model.joblib</code>.</p>
       <div class="hitl-controls">
         <label class="field field-wide">
-          <span>Feedback for Retraining or Switching Model <small>(optional)</small></span>
-          <textarea id="deploy-feedback" rows="2" placeholder="e.g. Run 20 trials optimizing F1, or switch to RandomForestClassifier"></textarea>
+          <span>Retrain / Switch Instructions <small>(optional — e.g. "Run 20 trials optimizing ROC-AUC" or "Select LogisticRegression")</small></span>
+          <textarea id="deploy-feedback" rows="2" placeholder="Describe metric, trial budget, or model changes..."></textarea>
         </label>
         <div class="hitl-buttons">
           <button id="deploy-revise-btn" type="button" class="btn btn-secondary">Request Changes (Retrain)</button>
@@ -145,9 +165,9 @@
       </div>
       <div id="deployed-box" class="deployed-box hidden">
         <div id="full-model-download" class="download-row"></div>
-        <label class="field field-wide" style="margin-top: 12px;">
-          <span>Live Raw-Row Local Inference Tester (JSON)</span>
-          <textarea id="predict-input" rows="3" placeholder='{"age": 42, "income": 35000, "city": "Delhi"}'></textarea>
+        <label class="field field-wide" style="margin-top: 14px;">
+          <span>Live Raw-Row Local Inference Tester <small>(JSON payload scored through packaged preprocessing + model)</small></span>
+          <textarea id="predict-input" rows="3" placeholder='{"age": 42, "income": 55000, "city": "Delhi"}'></textarea>
         </label>
         <div class="hitl-buttons" style="margin-top: 8px;">
           <button id="predict-btn" type="button" class="btn btn-primary">Run Prediction</button>

@@ -137,37 +137,69 @@ def _reenter_from_packaged(compiled, state: RunState, resume_payload: dict[str, 
         leaderboard=state.leaderboard,
         selected_models=cur_vals.get("selected_models") or None,
     )
+    cur_events = list(cur_vals.get("events", state.events))
+    base_ev_state = {"run_id": state.run_id, "events": cur_events}
+
     if resume_payload.get("picked_entry_id"):
+        note_reason = f"Switched exploratory validation candidate to {resume_payload.get('picked_entry_id')}."
+        events = lg._append_event(base_ev_state, "model_select", note_reason)
         updates = {
             "deploy_action": "select_model",
             "revision_notes": notes,
             "picked_entry_id": resume_payload.get("picked_entry_id"),
             "evaluation_mode": "exploratory",
             "holdout_evaluated": True,
+            "reasoning": note_reason,
+            "events": events,
+        }
+    elif parsed.get("action") == "advisory" and not (
+        resume_payload.get("target_metric")
+        or resume_payload.get("target_threshold") is not None
+        or resume_payload.get("selected_models")
+    ):
+        note_reason = parsed.get("reasoning", "")
+        events = lg._append_event(base_ev_state, "advisory", note_reason, status="waiting")
+        updates = {
+            "deploy_action": "advisory",
+            "revision_notes": notes,
+            "reasoning": note_reason,
+            "web_research": list(parsed.get("web_research") or state.web_research),
+            "events": events,
         }
     elif parsed.get("action") == "select_model" and parsed.get("picked_entry_id"):
+        note_reason = parsed.get("reasoning") or f"Selected {parsed['picked_entry_id']} from leaderboard."
+        events = lg._append_event(base_ev_state, "model_select", note_reason)
         updates = {
             "deploy_action": "select_model",
             "revision_notes": notes,
             "picked_entry_id": parsed["picked_entry_id"],
             "evaluation_mode": "exploratory",
             "holdout_evaluated": True,
+            "reasoning": note_reason,
+            "events": events,
         }
     else:
+        new_metric = resume_payload.get("target_metric") or parsed.get("target_metric") or state.target_metric
+        new_trials = int(parsed.get("n_trials") or resume_payload.get("n_trials") or cur_vals.get("n_trials") or 16)
+        new_models = resume_payload.get("selected_models") or parsed.get("selected_models") or cur_vals.get("selected_models") or []
+        note_reason = parsed.get("reasoning") or f"Exploratory retrain (metric={new_metric}, trials={new_trials})."
+        events = lg._append_event(base_ev_state, "train_revision", note_reason)
         updates = {
             "deploy_action": "revise",
             "revision_notes": notes,
-            "target_metric": resume_payload.get("target_metric") or parsed.get("target_metric") or state.target_metric,
+            "target_metric": new_metric,
             "target_threshold": (
                 resume_payload["target_threshold"]
                 if resume_payload.get("target_threshold") is not None
                 else (parsed["target_threshold"] if parsed.get("target_threshold") is not None else state.target_threshold)
             ),
-            "n_trials": int(parsed.get("n_trials") or resume_payload.get("n_trials") or cur_vals.get("n_trials") or 16),
+            "n_trials": new_trials,
             "top_k_override": parsed.get("top_k") or cur_vals.get("top_k_override"),
-            "selected_models": resume_payload.get("selected_models") or parsed.get("selected_models") or cur_vals.get("selected_models") or [],
+            "selected_models": new_models,
             "evaluation_mode": "exploratory",
             "holdout_evaluated": True,
+            "reasoning": note_reason,
+            "events": events,
         }
     compiled.update_state(cfg, updates, as_node="deploy_checkpoint")
     return compiled.invoke(None, config=cfg)

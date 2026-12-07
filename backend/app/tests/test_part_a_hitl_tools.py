@@ -60,3 +60,19 @@ def test_hitl2_feedback_routes_to_llm_bind_tools_for_retrain_and_model_pick(monk
     ).json()
     assert picked["status"] == "waiting_deploy_approval"
     assert picked["best_model_name"] == "LogisticRegression"
+
+    # 3. Unsupported feedback -> Tavily advisory fallback without retraining
+    monkeypatch.setattr(llm_tools, "get_llm", lambda: None)
+    monkeypatch.setattr(
+        llm_tools,
+        "search_web_tavily",
+        lambda *_a, **_kw: [{"title": "Boosting Guide", "url": "https://example.com", "content": "Use HistGradientBoosting or XGBoost for tabular data."}],
+    )
+    adv = client.post(
+        f"/api/runs/{rid}/deploy-request-changes",
+        json={"feedback": "use CatBoost instead"},
+    ).json()
+    assert adv["status"] == "waiting_deploy_approval"
+    assert "Tavily guidance" in adv["reasoning"]
+    assert len(adv["web_research"]) >= 1
+    assert adv["best_model_name"] == "LogisticRegression"

@@ -96,6 +96,16 @@ def test_qa7_plain_english_validation_errors():
     assert "distinct value" in str(e_one.value)
     assert "DataFrameSchema" not in str(e_one.value) and "<Check" not in str(e_one.value)
 
+    # Non-.csv filename guardrail
+    with pytest.raises(ValueError, match="Unsupported file type"):
+        validation.validate_csv_bytes(b"a,b\n1,2\n", filename="data.xlsx")
+
+    # All-empty feature column guardrail
+    df_null_col = make_messy(60)
+    df_null_col["empty_feat"] = None
+    with pytest.raises(ValueError, match="only missing values"):
+        validation.validate_before(df_null_col, target="churn")
+
 
 def test_qa8_clustering_e2e_benchmark_only_guard_and_select_by_entry_id():
     client = TestClient(main.app)
@@ -131,3 +141,24 @@ def test_qa8_clustering_e2e_benchmark_only_guard_and_select_by_entry_id():
     pred = client.post(f"/api/runs/{rid}/predict", json={"record": {"age": 38, "income": None, "city": "Dehli"}})
     assert pred.status_code == 200
     assert isinstance(pred.json()["prediction"], int)
+
+
+def test_recent_runs_scoped_by_client_id():
+    client = TestClient(main.app)
+    csv = make_messy(60).to_csv(index=False)
+
+    r_a = client.post(
+        "/api/runs",
+        files={"file": ("a.csv", csv)},
+        data={"target": "churn", "goal": "User A", "client_id": "browser_user_a"},
+    ).json()["run_id"]
+    r_b = client.post(
+        "/api/runs",
+        files={"file": ("b.csv", csv)},
+        data={"target": "churn", "goal": "User B", "client_id": "browser_user_b"},
+    ).json()["run_id"]
+
+    list_a = [r["run_id"] for r in client.get("/api/runs?client_id=browser_user_a").json()]
+    list_b = [r["run_id"] for r in client.get("/api/runs?client_id=browser_user_b").json()]
+    assert r_a in list_a and r_b not in list_a
+    assert r_b in list_b and r_a not in list_b

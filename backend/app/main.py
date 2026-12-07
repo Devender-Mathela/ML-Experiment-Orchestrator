@@ -90,6 +90,8 @@ def _launch_job(state: RunState, action: str, fn) -> dict[str, Any]:
         raise HTTPException(409, f"Job '{active['action']}' ({active['job_id']}) is already running for this run.")
     job = db.create_job(state.run_id, action)
     state.active_job_id = job["job_id"]
+    state.add_event(action, f"Started {action} job ({job['job_id']})...", status="info")
+    db.append_event(state.run_id, action, f"Started {action} job ({job['job_id']})...", status="info", job_id=job["job_id"])
     db.save_run(state)
 
     def _worker():
@@ -124,11 +126,11 @@ def get_job(job_id: str):
 
 
 @app.get("/api/runs")
-def list_all_runs():
-    """Return recent run history from Postgres (or in-memory fallback)."""
-    rows = db.list_runs()
-    if rows:
-        return rows
+def list_all_runs(client_id: Optional[str] = Query(None)):
+    """Return recent run history from Postgres (or in-memory fallback), scoped to client_id when provided."""
+    cid = client_id.strip()[:80] if client_id and client_id.strip() else None
+    if db.db_status().get("db_configured"):
+        return db.list_runs(client_id=cid)
     return [
         {
             "run_id": s.run_id,
@@ -139,6 +141,7 @@ def list_all_runs():
             "updated_at": None,
         }
         for s in reversed(list(RUNS.values()))
+        if not cid or s.client_id == cid
     ]
 
 
@@ -147,6 +150,7 @@ async def create_run(
     file: UploadFile = File(...),
     target: Optional[str] = Form(None),
     goal: str = Form(""),
+    client_id: Optional[str] = Form(None),
     auto_train: bool = Form(False),
     target_metric: Optional[str] = Form(None),
     target_threshold: Optional[float] = Form(None),
@@ -156,17 +160,19 @@ async def create_run(
     """Upload a CSV + optional target/goal. Validates and splits into train_raw/test_raw (or auto-trains)."""
     run_id = uuid.uuid4().hex[:8]
     clean_target = target.strip() if target and target.strip() else None
+    clean_goal = (goal or "").strip()[:500]
+    clean_client = client_id.strip()[:80] if client_id and client_id.strip() else None
     raw = await file.read()
     try:
-        df = validation.validate_csv_bytes(raw)
+        df = validation.validate_csv_bytes(raw, filename=file.filename)
     except ValueError as exc:
-        state = RunState(run_id=run_id, target=clean_target, goal=goal, status="rejected", error=str(exc))
+        state = RunState(run_id=run_id, client_id=clean_client, target=clean_target, goal=clean_goal, status="rejected", error=str(exc))
         state.add_event("rejected", f"Run rejected: {exc}", status="error")
         RUNS[run_id] = state
         db.save_run(state)
         return state.to_view()
 
-    state = RunState(run_id=run_id, target=clean_target, goal=goal, df=df, status="uploading")
+    state = RunState(run_id=run_id, client_id=clean_client, target=clean_target, goal=clean_goal, df=df, status="uploading")
     RUNS[run_id] = state
     fn = lambda: orchestrator.create_and_split(
         state,
