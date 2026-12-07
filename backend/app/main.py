@@ -78,9 +78,7 @@ class DeployRevisionRequest(BaseModel):
 
 
 class SelectModelRequest(BaseModel):
-    model_name: str
-    stage: str | None = None
-    entry_id: str | None = None
+    entry_id: str
 
 
 class PredictRequest(BaseModel):
@@ -428,7 +426,7 @@ def select_leaderboard_model(run_id: str, body: SelectModelRequest):
     state = _get(run_id)
     try:
         orchestrator.select_model(
-            state, runner.run_dir(state), model_name=body.model_name, stage=body.stage, entry_id=body.entry_id
+            state, runner.run_dir(state), entry_id=body.entry_id
         )
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc

@@ -26,8 +26,9 @@ def _tool_llm(tool_calls: list[dict], content: str = ""):
     )
 
 
-def test_qa3_set_drop_duplicates_conflicting_llm_guard_and_typed_precedence(monkeypatch):
+def test_qa3_keep_duplicates_keyword_and_typed_precedence(monkeypatch):
     monkeypatch.setenv("TAVILY_API_KEY", "")
+    monkeypatch.setattr(llm_tools, "get_llm", lambda: None)
     df = make_messy(80)
     # Force an exact duplicate row so dup_count > 0
     df = pd.concat([df, df.iloc[[0]]], ignore_index=True)
@@ -42,22 +43,15 @@ def test_qa3_set_drop_duplicates_conflicting_llm_guard_and_typed_precedence(monk
         "web_research": [],
     }
 
-    # Conflicting LLM tool calls on the same field must preserve prior plan & emit revision_warning
-    monkeypatch.setattr(llm_tools, "get_llm", lambda: _tool_llm([
-        {"name": "set_balance_strategy", "args": {"strategy": "smote"}},
-        {"name": "set_balance_strategy", "args": {"strategy": "none"}},
-    ]))
-    conflict_plan, _ = cleaning_agent.build_cleaning_plan(
+    # Ambiguous note without keywords preserves the prior plan
+    preserved_plan, _ = cleaning_agent.build_cleaning_plan(
         df, q, target="churn", problem_type="classification", goal="Predict churn",
-        revision_notes=["conflicting request"], current_plan=prior,
+        revision_notes=["looks mostly ok"], current_plan=prior,
     )
-    assert conflict_plan["balancing"]["strategy"] == "smote"
-    assert conflict_plan["revision_warning"]
+    assert preserved_plan["balancing"]["strategy"] == "smote"
+    assert preserved_plan["duplicates"]["action"] == "drop_duplicates"
 
-    # set_drop_duplicates(enabled=False) actually skips deduplication inside preprocessing.py
-    monkeypatch.setattr(llm_tools, "get_llm", lambda: _tool_llm([
-        {"name": "set_drop_duplicates", "args": {"enabled": False, "reason": "Keep duplicate rows"}},
-    ]))
+    # Keyword "keep duplicate rows" + typed override skips deduplication inside preprocessing.py
     keep_dup_plan, canon = cleaning_agent.build_cleaning_plan(
         df, q, target="churn", problem_type="classification", goal="Predict churn",
         revision_notes=["keep duplicate rows"], current_plan=prior,
@@ -75,8 +69,8 @@ def test_qa3_set_drop_duplicates_conflicting_llm_guard_and_typed_precedence(monk
 
 
 def test_qa4_predict_error_uses_red_banner_in_frontend_and_cors_on_errors():
-    js_code = FRONTEND_JS.read_text(encoding="utf-8")
     harness = f"""
+const fs = require('fs');
 const vm = require('vm');
 function makeClassList(init = []) {{
   const s = new Set(init);
@@ -99,7 +93,7 @@ const ctx = {{
   console,
 }};
 vm.createContext(ctx);
-vm.runInContext({json.dumps(js_code)}, ctx);
+vm.runInContext(fs.readFileSync({json.dumps(str(FRONTEND_JS))}, 'utf8'), ctx);
 (async () => {{
   vm.runInContext("currentRunId = 'r1';", ctx);
   await els['predict-btn'].listeners.click();
@@ -143,8 +137,10 @@ def test_qa7_plain_english_validation_errors():
         validation.validate_csv_bytes(b"age,income,churn\n")
     assert "0 data rows" in str(e_hdr.value)
 
-    # Fewer than 50 rows
-    df_small = make_messy(12)
+    # Fewer than 50 rows (with both classes present so row-count rule triggers)
+    df_small = make_messy(60).head(12).copy()
+    df_small.loc[df_small.index[0], "churn"] = 1
+    df_small.loc[df_small.index[1], "churn"] = 0
     with pytest.raises(ValueError) as e_small:
         validation.validate_before(df_small, target="churn")
     assert "50 rows" in str(e_small.value)
@@ -186,14 +182,14 @@ def test_qa8_clustering_e2e_benchmark_only_guard_and_auto_train_parity():
     if agg_rows:
         assert agg_rows[0]["benchmark_only"] is True
         # Attempting to package/select benchmark-only AgglomerativeClustering must be blocked with 409
-        bad_sel = client.post(f"/api/runs/{rid}/select-model", json={"model_name": "Agglomerative_k3"})
+        bad_sel = client.post(f"/api/runs/{rid}/select-model", json={"entry_id": agg_rows[0]["entry_id"]})
         assert bad_sel.status_code == 409
 
     # Select a serving-capable KMeans entry by entry_id, package, and predict cleanly!
     km_row = next(r for r in trained["leaderboard"] if not r.get("benchmark_only"))
     sel = client.post(
         f"/api/runs/{rid}/select-model",
-        json={"model_name": km_row["model_name"], "entry_id": km_row["entry_id"]},
+        json={"entry_id": km_row["entry_id"]},
     ).json()
     assert sel["best_model_name"] == km_row["model_name"]
 
@@ -204,3 +200,33 @@ def test_qa8_clustering_e2e_benchmark_only_guard_and_auto_train_parity():
     pred = client.post(f"/api/runs/{rid}/predict", json={"record": {"age": 38, "income": None, "city": "Dehli"}})
     assert pred.status_code == 200
     assert isinstance(pred.json()["prediction"], int)
+
+
+def test_keep_duplicates_e2e_preserves_train_dupes_and_zero_test_overlap():
+    client = TestClient(main.app)
+    df = make_messy(60)
+    df_with_dupes = pd.concat([df, df.iloc[[0] * 8]], ignore_index=True)
+
+    created = client.post(
+        "/api/runs",
+        files={"file": ("dupes.csv", df_with_dupes.to_csv(index=False))},
+        data={"target": "churn", "goal": "Predict churn"},
+    ).json()
+    rid = created["run_id"]
+
+    rev = client.post(
+        f"/api/runs/{rid}/request-changes",
+        json={"feedback": "", "drop_duplicates": False},
+    ).json()
+    assert rev["cleaning_plan"]["duplicates"]["action"] == "skip_duplicates"
+
+    done = client.post(f"/api/runs/{rid}/approve", json={"apply_transforms": True}).json()
+    assert done["status"] == "done"
+    assert done["clean_diff"]["duplicates_dropped"] == 0
+
+    train_raw = pd.read_csv(done["artifacts"]["train_raw"]).drop(columns=["churn"])
+    test_raw = pd.read_csv(done["artifacts"]["test_raw"]).drop(columns=["churn"])
+    assert train_raw.duplicated().any()
+    train_hashes = set(pd.util.hash_pandas_object(train_raw, index=False).tolist())
+    test_hashes = set(pd.util.hash_pandas_object(test_raw, index=False).tolist())
+    assert train_hashes.isdisjoint(test_hashes)

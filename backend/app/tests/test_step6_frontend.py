@@ -23,8 +23,9 @@ def test_frontend_static_assets_served():
 
 
 def test_frontend_uses_configured_render_api_base():
-    app_js = (Path(__file__).resolve().parents[3] / "frontend" / "app.js").read_text(encoding="utf-8")
+    app_js_path = Path(__file__).resolve().parents[3] / "frontend" / "app.js"
     harness = f"""
+const fs = require('fs');
 const vm = require('vm');
 const noopEl = () => ({{
   textContent: '', innerHTML: '', value: '', disabled: false, dataset: {{}}, files: [], className: '',
@@ -38,7 +39,7 @@ const ctx = {{
   console,
 }};
 vm.createContext(ctx);
-vm.runInContext({json.dumps(app_js)}, ctx);
+vm.runInContext(fs.readFileSync({json.dumps(str(app_js_path))}, 'utf8'), ctx);
 console.log(vm.runInContext('API_BASE', ctx));
 """
     proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=False)

@@ -19,9 +19,7 @@ def test_eval_loop_stops_at_max_3_retries_when_target_unreachable():
     )
     res = evaluation_agent.run_eval_and_retry_loop(
         prep["X_train_ready"],
-        prep["X_test_ready"],
         prep["y_train_ready"],
-        prep["y_test_ready"],
         problem_type="classification",
         target_metric="f1",
         target_threshold=0.999,  # unreachable so all 3 retries fire
@@ -45,9 +43,7 @@ def test_eval_passes_without_retry_when_threshold_met_and_supports_reg_cluster()
     )
     reg_res = evaluation_agent.run_eval_and_retry_loop(
         reg["X_train_ready"],
-        reg["X_test_ready"],
         reg["y_train_ready"],
-        reg["y_test_ready"],
         problem_type="regression",
         target_metric="rmse",
         target_threshold=None,
@@ -55,7 +51,7 @@ def test_eval_passes_without_retry_when_threshold_met_and_supports_reg_cluster()
     )
     assert reg_res["retry_count"] == 0
     assert "predicted_vs_actual" in reg_res["eval_charts"]
-    assert "rmse" in reg_res["test_metrics"]
+    assert "rmse" in reg_res["val_metrics"]
 
     clust = preprocessing.run_preprocessing(
         df.drop(columns=["churn"]),
@@ -66,8 +62,6 @@ def test_eval_passes_without_retry_when_threshold_met_and_supports_reg_cluster()
     )
     cl_res = evaluation_agent.run_eval_and_retry_loop(
         clust["X_train_ready"],
-        clust["X_test_ready"],
-        None,
         None,
         problem_type="clustering",
         target_metric="silhouette",
@@ -76,4 +70,4 @@ def test_eval_passes_without_retry_when_threshold_met_and_supports_reg_cluster()
     )
     assert cl_res["retry_count"] == 0
     assert "cluster_scatter" in cl_res["eval_charts"]
-    assert "silhouette" in cl_res["test_metrics"]
+    assert "silhouette" in cl_res["val_metrics"]

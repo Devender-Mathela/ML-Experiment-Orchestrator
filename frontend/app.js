@@ -197,9 +197,7 @@ function renderHitlPlan(run) {
   const diffBox = el("plan-diff-box");
   if (diffBox) {
     const diffs = p.last_diff || [];
-    if (p.revision_warning) {
-      showStatus("plan-diff-box", p.revision_warning, true);
-    } else if (diffs.length) {
+    if (diffs.length) {
       const txt = diffs.map((d) => `${d.field}: ${d.before} -> ${d.after}`).join(" | ");
       showStatus("plan-diff-box", `Applied changes: ${txt}`, false);
     } else {
@@ -219,9 +217,10 @@ function renderModelCheckboxes(containerId, models, prefix) {
   if (!box || !models.length) return;
   box.innerHTML = `<span>Candidate Models <small>(uncheck to exclude before training)</small></span>` +
     `<div style="display:flex;flex-wrap:wrap;gap:10px;font-weight:400;">` +
-    models.map((m) =>
-      `<label class="inline-check"><input type="checkbox" data-model-pick="${esc(prefix)}" value="${esc(m.name)}" checked /> ${esc(m.name)}${m.benchmark_only ? " <small>(Benchmark-Only)</small>" : ""}</label>`
-    ).join("") + `</div>`;
+    models.map((m) => {
+      const tag = m.benchmark_only ? "Benchmark-Only" : (m.family || "");
+      return `<label class="inline-check"><input type="checkbox" data-model-pick="${esc(prefix)}" value="${esc(m.name)}" checked /> ${esc(m.name)}${tag ? ` <small>(${esc(tag)})</small>` : ""}</label>`;
+    }).join("") + `</div>`;
 }
 
 function readSelectedModels(prefix) {
@@ -345,7 +344,7 @@ function renderPhase2(run, insights) {
     const isActive = r.model_name === run.best_model_name;
     const actionBtn = r.benchmark_only
       ? `<span class="hint">Benchmark-Only</span>`
-      : `<button type="button" class="btn btn-secondary select-model-btn" data-entry-id="${esc(r.entry_id || "")}" data-model="${esc(r.model_name)}" data-stage="${esc(r.stage)}" ${isActive ? "disabled" : ""}>${isActive ? "Selected" : "Select"}</button>`;
+      : `<button type="button" class="btn btn-secondary select-model-btn" data-entry-id="${esc(r.entry_id || "")}" ${isActive ? "disabled" : ""}>${isActive ? "Selected" : "Select"}</button>`;
     return `<tr><td>${i + 1}</td><td>${esc(r.model_name)}</td><td>${esc(r.stage)}</td><td>${r.cv_score}</td><td><code>${esc(JSON.stringify(r.params || {}))}</code></td><td>${actionBtn}</td></tr>`;
   }).join("");
   el("leaderboard-table").innerHTML = `<table><tr><th>#</th><th>Model</th><th>Stage</th><th>CV (${esc(run.target_metric)})</th><th>Params</th><th>Action</th></tr>${rows}</table>`;
@@ -353,7 +352,7 @@ function renderPhase2(run, insights) {
     btn.addEventListener("click", async () => {
       await postAction(
         `${API_BASE}/api/runs/${currentRunId}/select-model`,
-        { model_name: btn.dataset.model, stage: btn.dataset.stage || null, entry_id: btn.dataset.entryId || null },
+        { entry_id: btn.dataset.entryId },
         btn,
         "Selecting...",
         (updated) => `Switched candidate to ${updated.best_model_name} (Validation OOF updated).`,
@@ -581,9 +580,7 @@ el("revise-btn").addEventListener("click", async () => {
     (run) => {
       el("feedback-input").value = "";
       const p = run.cleaning_plan || {};
-      return p.revision_warning
-        ? p.revision_warning
-        : `Plan updated — Outliers: ${p.outliers?.method || "iqr"}, Balance: ${p.balancing?.strategy || "none"}, Dupes: ${p.duplicates?.action || "drop_duplicates"}.`;
+      return `Plan updated — Outliers: ${p.outliers?.method || "iqr"}, Balance: ${p.balancing?.strategy || "none"}, Dupes: ${p.duplicates?.action || "drop_duplicates"}.`;
     }
   );
 });

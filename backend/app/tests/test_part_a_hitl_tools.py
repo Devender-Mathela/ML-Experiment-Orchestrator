@@ -48,11 +48,8 @@ def test_hitl1_no_smote_and_revision_locking_offline(monkeypatch):
     assert p3["balancing"]["strategy"] == "none"
 
 
-def test_hitl1_feedback_routes_to_llm_bind_tools(monkeypatch):
-    fake = _tool_llm([
-        {"name": "set_balance_strategy", "args": {"strategy": "none", "reason": "User explicitly asked for no SMOTE."}},
-    ])
-    monkeypatch.setattr(llm_tools, "get_llm", lambda: fake)
+def test_hitl1_feedback_applies_keywords_and_typed_overrides(monkeypatch):
+    monkeypatch.setattr(llm_tools, "get_llm", lambda: None)
     monkeypatch.setattr(llm_tools, "search_web_tavily", lambda *_a, **_kw: [])
 
     df = make_messy(80)
@@ -70,7 +67,7 @@ def test_hitl1_feedback_routes_to_llm_bind_tools(monkeypatch):
     )
     assert plan["balancing"]["strategy"] == "none"
     assert plan["outliers"]["method"] == "iqr"
-    assert "no SMOTE" in plan["reasoning"]
+    assert cleaning_agent.is_no_smote("please don't use smote") is True
 
 
 def test_hitl2_feedback_routes_to_llm_bind_tools_for_retrain_and_model_pick(monkeypatch):

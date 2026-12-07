@@ -10,8 +10,7 @@ def profile(df: pd.DataFrame, out_dir: Path) -> dict:
     from ydata_profiling import ProfileReport
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    use_minimal = len(df) > 250 or df.shape[1] > 12
-    report = ProfileReport(df, minimal=use_minimal, progress_bar=False, title="Data profile")
+    report = ProfileReport(df, minimal=True, progress_bar=False, title="Data profile")
     html_path = out_dir / "profile.html"
     report.to_file(html_path)
     table = report.get_description().table

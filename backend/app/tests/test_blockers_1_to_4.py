@@ -43,9 +43,10 @@ def test_blocker1_zero_test_leakage_and_once_only_holdout_with_exploratory_flag(
     assert "f1" in trained["val_metrics"]
     assert holdout_calls == 0
 
+    lr_row = next(r for r in trained["leaderboard"] if r["model_name"] == "LogisticRegression")
     switched = client.post(
         f"/api/runs/{rid}/select-model",
-        json={"model_name": "LogisticRegression"},
+        json={"entry_id": lr_row["entry_id"]},
     ).json()
     assert switched["best_model_name"] == "LogisticRegression"
     assert switched["test_metrics"] == {}

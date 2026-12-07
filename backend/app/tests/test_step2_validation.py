@@ -36,9 +36,9 @@ def test_detect_problem_types():
 def test_validate_before_rejects_missing_target_or_few_rows():
     with pytest.raises(ValueError, match="not found"):
         validation.validate_before(_df(), "missing_col")
-    with pytest.raises(SchemaError):
+    with pytest.raises(ValueError, match="50 rows"):
         validation.validate_before(_df(20), "churn")
     df_one = _df()
     df_one["churn"] = 1
-    with pytest.raises(SchemaError):
+    with pytest.raises(ValueError, match="distinct value"):
         validation.validate_before(df_one, "churn")

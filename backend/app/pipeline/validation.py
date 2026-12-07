@@ -33,9 +33,9 @@ def detect_problem_type(df: pd.DataFrame, target: str | None, goal: str = "") ->
 
     s = df[target].dropna()
     if s.nunique() < 2:
-        sample = repr(s.iloc[0]) if len(s) else "none"
+        raw_sample = s.iloc[0].item() if len(s) and hasattr(s.iloc[0], "item") else (s.iloc[0] if len(s) else "none")
         raise ValueError(
-            f"Target column '{target}' has only {s.nunique()} distinct value ({sample}). "
+            f"Target column '{target}' has only {s.nunique()} distinct value ({raw_sample!r}). "
             "At least 2 distinct classes or values are required to train a model (or leave Target blank for clustering)."
         )
 
@@ -65,9 +65,9 @@ def _friendly_before_error(df: pd.DataFrame, target: str | None) -> str:
         s = df[target].dropna()
         n_uniq = int(s.nunique())
         if n_uniq < 2:
-            sample = repr(s.iloc[0]) if len(s) else "none"
+            raw_sample = s.iloc[0].item() if len(s) and hasattr(s.iloc[0], "item") else (s.iloc[0] if len(s) else "none")
             return (
-                f"Target column '{target}' has only {n_uniq} distinct value ({sample}). "
+                f"Target column '{target}' has only {n_uniq} distinct value ({raw_sample!r}). "
                 "At least 2 distinct classes or values are required to train a supervised model (or leave Target blank for clustering)."
             )
     if len(df) < MIN_ROWS:

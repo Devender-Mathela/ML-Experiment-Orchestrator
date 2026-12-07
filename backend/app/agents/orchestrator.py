@@ -31,9 +31,11 @@ def _sync_legacy_plan(state: RunState) -> None:
     suggested = state.canonical_lists.get(city_col, []) if city_col else []
     ptype = state.problem_type or "classification"
     cands = [
-        {"name": m, "benchmark_only": (m == "Agglomerative_k3")}
-        for m in model_agent.candidate_names(ptype)
+        {"name": m, **model_agent.MODEL_CAPABILITIES.get(m, {"family": "other", "supports_class_weight": False, "benchmark_only": False})}
+        for m in model_agent.candidate_names(ptype, include_extended=True)
     ]
+    if ptype in {"classification", "regression"}:
+        cands.append({"name": "StackingEnsemble", **model_agent.MODEL_CAPABILITIES["StackingEnsemble"]})
     state.plan = {
         "problem_type": state.problem_type,
         "profile": state.quality_report.get("profile", {}),
@@ -209,22 +211,19 @@ def _reenter_from_packaged(compiled, state: RunState, resume_payload: dict[str, 
         leaderboard=state.leaderboard,
         selected_models=cur_vals.get("selected_models") or None,
     )
-    if resume_payload.get("picked_model_name") or resume_payload.get("picked_entry_id"):
+    if resume_payload.get("picked_entry_id"):
         updates = {
             "deploy_action": "select_model",
             "revision_notes": notes,
-            "picked_model_name": resume_payload.get("picked_model_name"),
-            "picked_model_stage": resume_payload.get("picked_model_stage"),
             "picked_entry_id": resume_payload.get("picked_entry_id"),
             "evaluation_mode": "exploratory",
             "holdout_evaluated": True,
         }
-    elif parsed.get("action") == "select_model" and parsed.get("picked_model_name"):
+    elif parsed.get("action") == "select_model" and parsed.get("picked_entry_id"):
         updates = {
             "deploy_action": "select_model",
             "revision_notes": notes,
-            "picked_model_name": parsed["picked_model_name"],
-            "picked_model_stage": parsed.get("picked_model_stage"),
+            "picked_entry_id": parsed["picked_entry_id"],
             "evaluation_mode": "exploratory",
             "holdout_evaluated": True,
         }
@@ -282,19 +281,23 @@ def revise_phase2(
 def select_model(
     state: RunState,
     out_dir: Path,
-    model_name: str,
-    stage: Optional[str] = None,
-    entry_id: Optional[str] = None,
+    entry_id: str,
 ) -> RunState:
-    """Manually pick a model from the leaderboard before final holdout evaluation & packaging."""
+    """Manually pick a model from the leaderboard by entry_id before final holdout evaluation & packaging."""
     if state.status not in {"waiting_deploy_approval", "packaged", "deployed"}:
         raise ValueError(f"cannot select leaderboard model while status is '{state.status}'")
 
+    board = state.leaderboard or []
+    matches = [r for r in board if entry_id and r.get("entry_id") == entry_id]
+    if not matches:
+        raise ValueError(f"Requested model '{entry_id}' was not found on the leaderboard.")
+    chosen = matches[0]
+    if chosen.get("benchmark_only"):
+        raise ValueError(f"Model '{chosen['model_name']}' is benchmark-only and cannot be packaged for prediction.")
+
     payload = {
         "action": "revise",
-        "feedback": f"Manual selection: {model_name}",
-        "picked_model_name": model_name,
-        "picked_model_stage": stage,
+        "feedback": f"Manual selection: {chosen['model_name']} ({entry_id})",
         "picked_entry_id": entry_id,
     }
     with db.open_checkpointer() as cp:
@@ -373,9 +376,12 @@ def predict_record(full_bundle: dict[str, Any], record: dict[str, Any]) -> dict[
             cleaned = cleaning.basic_clean(row[col])
         row[col] = cleaned.astype(object).where(cleaned.notna(), np.nan)
 
-    prep = full_bundle["prep_pipeline"]
-    transformer = prep.named_steps["prep"] if hasattr(prep, "named_steps") and "prep" in prep.named_steps else prep
-    X_ready = transformer.transform(row)
+    prep = full_bundle.get("prep_pipeline")
+    if prep is None:
+        X_ready = row
+    else:
+        transformer = prep.named_steps["prep"] if hasattr(prep, "named_steps") and "prep" in prep.named_steps else prep
+        X_ready = transformer.transform(row)
 
     model = full_bundle["model"]
     le = full_bundle.get("label_encoder")

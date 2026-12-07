@@ -20,7 +20,7 @@ def test_frontend_handoff_markup_and_approve_payload():
     assert 'id="download-links"' in html
 
     # Verify approve button sends apply_transforms=true, train_baseline=false and renders handoff on done
-    js_code = (FRONTEND_DIR / "app.js").read_text(encoding="utf-8")
+    js_path = FRONTEND_DIR / "app.js"
     harness = f"""
 const fs = require('fs');
 const vm = require('vm');
@@ -61,7 +61,7 @@ const ctx = {{
   console,
 }};
 vm.createContext(ctx);
-vm.runInContext({json.dumps(js_code)}, ctx);
+vm.runInContext(fs.readFileSync({json.dumps(str(js_path))}, 'utf8'), ctx);
 (async () => {{
   vm.runInContext("currentRunId = 'r99';", ctx);
   await elements['approve-btn'].listeners.click();

@@ -63,16 +63,38 @@ def next_retry_config(
     n_trials: int,
     locked_no_smote: bool = False,
 ) -> dict[str, Any]:
-    """Propose the next tuning/balancing adjustment for a retry round without overriding human locks."""
+    """Bounded adaptive search adjustments driven strictly by validation performance and human locks."""
+    bounded = lambda t: min(32, max(t, 12))
     if retry_count == 0:
-        return {"n_trials": max(n_trials + 8, 18), "top_k": 3, "balance_strategy": balance_strategy}
+        return {
+            "n_trials": bounded(n_trials + 6),
+            "top_k": 3,
+            "balance_strategy": balance_strategy,
+            "search_mode": "wide",
+            "include_extended": True,
+            "enable_stacking": True,
+        }
     if retry_count == 1 and problem_type == "classification":
         if locked_no_smote:
             alt_balance = "class_weight" if balance_strategy == "none" else balance_strategy
         else:
             alt_balance = "smote" if balance_strategy != "smote" else "class_weight"
-        return {"n_trials": max(n_trials + 8, 20), "top_k": 3, "balance_strategy": alt_balance}
-    return {"n_trials": max(n_trials + 12, 24), "top_k": 4, "balance_strategy": balance_strategy}
+        return {
+            "n_trials": bounded(n_trials + 8),
+            "top_k": 3,
+            "balance_strategy": alt_balance,
+            "search_mode": "wide",
+            "include_extended": True,
+            "enable_stacking": True,
+        }
+    return {
+        "n_trials": bounded(n_trials + 12),
+        "top_k": 4,
+        "balance_strategy": balance_strategy,
+        "search_mode": "wide",
+        "include_extended": True,
+        "enable_stacking": True,
+    }
 
 
 def _score_predictions(
@@ -278,9 +300,7 @@ def evaluate_on_test(
 
 def run_eval_and_retry_loop(
     X_train: pd.DataFrame,
-    _X_test_unused: pd.DataFrame,
     y_train: Optional[pd.Series],
-    _y_test_unused: Optional[pd.Series],
     problem_type: str,
     target_metric: str,
     target_threshold: Optional[float],
@@ -313,7 +333,6 @@ def run_eval_and_retry_loop(
         candidate = {
             **tuned,
             "val_metrics": val_metrics,
-            "test_metrics": val_metrics,  # preserved key compatibility for standalone unit tests only
             "eval_charts": eval_charts,
             "primary_score": primary_score,
             "retry_count": round_idx,

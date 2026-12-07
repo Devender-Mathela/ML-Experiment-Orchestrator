@@ -21,9 +21,7 @@ def test_shap_insights_and_mlflow_logging_for_classification(tmp_path):
     )
     ev = evaluation_agent.run_eval_and_retry_loop(
         prep["X_train_ready"],
-        prep["X_test_ready"],
         prep["y_train_ready"],
-        prep["y_test_ready"],
         problem_type="classification",
         target_metric="f1",
         target_threshold=0.5,
@@ -41,7 +39,7 @@ def test_shap_insights_and_mlflow_logging_for_classification(tmp_path):
         "classification",
         "f1",
         ev["best_model_name"],
-        ev["test_metrics"],
+        ev["val_metrics"],
         ev["leaderboard"],
         shap_summary,
         goal="Predict churn",
@@ -60,7 +58,7 @@ def test_shap_insights_and_mlflow_logging_for_classification(tmp_path):
         target_metric="f1",
         best_model_name=ev["best_model_name"],
         best_params=ev["best_params"],
-        test_metrics=ev["test_metrics"],
+        test_metrics=ev["val_metrics"],
         leaderboard=ev["leaderboard"],
         shap_summary=shap_summary,
         insights_report=report,
@@ -80,7 +78,7 @@ def test_insights_supports_clustering_centroids():
         canonical_lists={"city": ["delhi", "mumbai", "pune"]},
     )
     ev = evaluation_agent.run_eval_and_retry_loop(
-        prep["X_train_ready"], prep["X_test_ready"], None, None,
+        prep["X_train_ready"], None,
         problem_type="clustering", target_metric="silhouette", target_threshold=0.1, n_trials=3,
     )
     shap_summary, _ = insights_agent.compute_shap_summary(

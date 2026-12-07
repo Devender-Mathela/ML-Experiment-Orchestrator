@@ -1,8 +1,6 @@
 """Separate Data Cleaning Agent: plans text, duplicate, outlier, imputation, encoding, and balancing steps."""
-import copy
 from typing import Any, Literal, Optional
 import pandas as pd
-from langchain_core.tools import tool
 from pydantic import BaseModel
 
 from app.agents import llm_tools
@@ -10,6 +8,24 @@ from app.pipeline import cleaning
 
 _ALLOWED_OUTLIERS = {"iqr", "mad", "none"}
 _ALLOWED_BALANCE = {"smote", "class_weight", "none"}
+_NO_SMOTE_PHRASES = (
+    "no smote",
+    "without smote",
+    "skip smote",
+    "disable smote",
+    "remove smote",
+    "don't use smote",
+    "dont use smote",
+    "no balanc",
+    "skip balanc",
+    "without balanc",
+    "disable balanc",
+)
+
+
+def is_no_smote(text: str) -> bool:
+    """Return True if text explicitly asks to disable SMOTE or class balancing."""
+    return any(p in str(text or "").lower() for p in _NO_SMOTE_PHRASES)
 
 
 class CleaningDecision(BaseModel):
@@ -39,7 +55,7 @@ def _explicit_balance_override(problem_type: str | None, goal: str, notes: list[
         t = text.lower()
         if "class_weight" in t or "class weight" in t:
             return "class_weight"
-        if any(p in t for p in ("no smote", "without smote", "skip smote", "disable smote", "remove smote", "don't use smote", "dont use smote", "no balanc", "skip balanc", "without balanc", "disable balanc")):
+        if is_no_smote(t):
             return "none"
         if "smote" in t:
             return "smote"
@@ -55,136 +71,6 @@ def _explicit_duplicate_override(notes: list[str]) -> Optional[bool]:
         if any(p in t for p in ("drop duplicate", "remove duplicate", "dedup")):
             return True
     return None
-
-
-def _build_cleaning_tools(state_box: dict[str, Any], problem_type: str | None, text_cols: list[str]):
-    """Create allowlisted tools that mutate a working copy of the current cleaning plan."""
-    reasons: list[str] = []
-    seen_tools: dict[str, list[Any]] = {}
-
-    @tool
-    def set_outlier_method(method: Literal["iqr", "mad", "none"], reason: str = "") -> str:
-        """Change numeric outlier capping method ('iqr', 'mad', or 'none')."""
-        if method in _ALLOWED_OUTLIERS:
-            state_box["outlier_method"] = method
-            seen_tools.setdefault("outlier", []).append(method)
-        if reason:
-            reasons.append(reason)
-        return f"outlier_method={state_box['outlier_method']}"
-
-    @tool
-    def set_balance_strategy(strategy: Literal["smote", "class_weight", "none"], reason: str = "") -> str:
-        """Change class balancing ('smote', 'class_weight', or 'none' when user rejects SMOTE/balancing)."""
-        applied = strategy if (problem_type == "classification" and strategy in _ALLOWED_BALANCE) else "none"
-        state_box["balance_strategy"] = applied
-        seen_tools.setdefault("balance", []).append(applied)
-        if reason:
-            reasons.append(reason)
-        return f"balance_strategy={applied}"
-
-    @tool
-    def set_drop_duplicates(enabled: bool, reason: str = "") -> str:
-        """Enable or disable exact duplicate-row removal before splitting."""
-        state_box["drop_duplicates"] = bool(enabled)
-        seen_tools.setdefault("duplicates", []).append(bool(enabled))
-        if reason:
-            reasons.append(reason)
-        return f"drop_duplicates={bool(enabled)}"
-
-    @tool
-    def set_rare_label_encoding(enabled: bool, reason: str = "") -> str:
-        """Enable or disable grouping rare text categories before one-hot encoding."""
-        state_box["rare_label"] = bool(enabled)
-        seen_tools.setdefault("rare_label", []).append(bool(enabled))
-        if reason:
-            reasons.append(reason)
-        return f"rare_label_encoding={bool(enabled)}"
-
-    @tool
-    def update_canonical_list(column: str, values: list[str], reason: str = "") -> str:
-        """Update canonical text spelling list for a low-cardinality column."""
-        if column in text_cols and values:
-            state_box["canonical_lists"][column] = [str(v).strip().lower() for v in values if str(v).strip()]
-        if reason:
-            reasons.append(reason)
-        return f"canonical[{column}] updated"
-
-    @tool
-    def keep_current_plan(reason: str = "") -> str:
-        """Keep current plan unchanged when user asks a question or makes ambiguous feedback."""
-        if reason:
-            reasons.append(reason)
-        return "kept current plan"
-
-    tools = [
-        set_outlier_method,
-        set_balance_strategy,
-        set_drop_duplicates,
-        set_rare_label_encoding,
-        update_canonical_list,
-        keep_current_plan,
-    ]
-    return tools, reasons, seen_tools
-
-
-def _llm_revise_with_tools(
-    llm,
-    problem_type: str | None,
-    goal: str,
-    quality_report: dict,
-    notes: list[str],
-    state_box: dict[str, Any],
-    text_cols: list[str],
-    research: list[dict[str, str]],
-) -> tuple[str, str]:
-    """Send human feedback directly to the LLM; return (status: ok|conflict|empty|error, summary)."""
-    snapshot = copy.deepcopy(state_box)
-    tools, reasons, seen_tools = _build_cleaning_tools(state_box, problem_type, text_cols)
-    tool_map = {t.name: t for t in tools}
-    latest = notes[-1] if notes else ""
-    research_text = "\n".join(f"- {r['title']}: {r['content']}" for r in research) or "None"
-    prompt = (
-        "You are the Data Cleaning Agent reviewing human feedback on the current preprocessing plan.\n"
-        f"Problem type: {problem_type}\nGoal: {goal or 'N/A'}\n"
-        f"Quality score: {quality_report.get('score')}/100 | Warnings: {quality_report.get('warnings', [])}\n"
-        f"Current plan: outlier_method={state_box['outlier_method']}, "
-        f"balance_strategy={state_box['balance_strategy']}, "
-        f"drop_duplicates={state_box['drop_duplicates']}, "
-        f"rare_label_encoding={state_box['rare_label']}\n"
-        f"Editable text columns: {text_cols}\n"
-        f"Latest human feedback: {latest!r}\n"
-        f"All revision notes (oldest -> newest): {notes}\n"
-        f"Web guidance:\n{research_text}\n\n"
-        "Call ONLY the tool(s) needed to apply the human request and leave untouched settings unchanged. "
-        "Examples: 'no SMOTE' -> set_balance_strategy(strategy='none'); "
-        "'drop duplicates only' -> set_drop_duplicates(enabled=True) + set_outlier_method(method='none') + set_balance_strategy(strategy='none'). "
-        "If feedback is unclear/ambiguous, call keep_current_plan and explain what needs clarification."
-    )
-    try:
-        msg = llm.bind_tools(tools).invoke(prompt)
-        calls = getattr(msg, "tool_calls", None) or []
-        if not calls:
-            state_box.update(snapshot)
-            return "empty", "No clear plan change detected from feedback; prior plan preserved."
-        for call in calls:
-            fn = tool_map.get(call.get("name"))
-            if fn is not None:
-                fn.invoke(call.get("args") or {})
-        # Reject conflicting calls targeting different values on the same setting in one turn
-        for k, vals in seen_tools.items():
-            if len(set(vals)) > 1:
-                state_box.update(snapshot)
-                return "conflict", f"Conflicting changes proposed for '{k}'; prior plan preserved. Please specify one choice."
-        raw_content = getattr(msg, "content", "")
-        text_reason = (
-            " ".join(b.get("text", "") for b in raw_content if isinstance(b, dict)).strip()
-            if isinstance(raw_content, list)
-            else str(raw_content or "").strip()
-        )
-        return "ok", (" ".join(reasons).strip() or text_reason)
-    except Exception:
-        state_box.update(snapshot)
-        return "error", "LLM tool call failed or timed out; fallback/prior plan preserved."
 
 
 def _llm_advise_cleaning(
@@ -256,7 +142,7 @@ def build_cleaning_plan(
     notes = revision_notes or []
     overrides = canonical_overrides or {}
     typed = typed_overrides or {}
-    prior = copy.deepcopy(current_plan) if current_plan else None
+    prior = current_plan or None
 
     breakdown = quality_report.get("breakdown", {})
     outlier_cols = breakdown.get("outlier_columns", {})
@@ -285,51 +171,24 @@ def build_cleaning_plan(
     explicit_balance = _explicit_balance_override(problem_type, "" if prior else goal, active_notes)
     explicit_dupes = _explicit_duplicate_override(active_notes)
 
-    llm = llm_tools.get_llm()
     reasoning = (prior or {}).get("reasoning", "")
     web_research = list((prior or {}).get("web_research", []))
     drop_dupes = base_drop_dupes
-    warning_msg = ""
 
-    if prior and notes and llm is not None and hasattr(llm, "bind_tools"):
-        if not web_research:
-            web_research = llm_tools.search_web_tavily(
-                f"{problem_type or 'tabular'} ML preprocessing outlier capping vs class imbalance best practices {goal[:60]}",
-                max_results=2,
-            )
-        state_box: dict[str, Any] = {
-            "outlier_method": base_outlier,
-            "balance_strategy": base_balance,
-            "drop_duplicates": base_drop_dupes,
-            "rare_label": rare_label,
-            "canonical_lists": canonical_lists,
-        }
-        status_res, tool_reason = _llm_revise_with_tools(
-            llm, problem_type, goal, quality_report, notes, state_box, text_cols, web_research
-        )
-        if status_res == "ok":
-            outlier_method = explicit_outlier or state_box["outlier_method"]
-            balance_strategy = explicit_balance or state_box["balance_strategy"]
-            drop_dupes = explicit_dupes if explicit_dupes is not None else bool(state_box["drop_duplicates"])
-            rare_label = bool(state_box["rare_label"])
-            canonical_lists = state_box["canonical_lists"]
-            reasoning = tool_reason or reasoning
-        else:
-            warning_msg = tool_reason
-            outlier_method = explicit_outlier or base_outlier
-            balance_strategy = explicit_balance or base_balance
-            drop_dupes = explicit_dupes if explicit_dupes is not None else base_drop_dupes
-    elif prior and not notes:
-        outlier_method = base_outlier
-        balance_strategy = base_balance
+    if prior:
+        # Revisions only apply explicit keywords from the newest note over the prior plan
+        outlier_method = explicit_outlier or base_outlier
+        balance_strategy = explicit_balance or base_balance
+        if explicit_dupes is not None:
+            drop_dupes = explicit_dupes
     else:
         default_outlier = explicit_outlier or base_outlier
         default_balance = explicit_balance or base_balance
         llm_outlier, llm_balance, llm_reason, llm_research = _llm_advise_cleaning(
             problem_type, goal, quality_report, notes, default_outlier, default_balance
         )
-        outlier_method = explicit_outlier or (base_outlier if prior else llm_outlier)
-        balance_strategy = explicit_balance or (base_balance if prior else llm_balance)
+        outlier_method = explicit_outlier or llm_outlier
+        balance_strategy = explicit_balance or llm_balance
         if explicit_dupes is not None:
             drop_dupes = explicit_dupes
         reasoning = llm_reason or reasoning
@@ -376,7 +235,6 @@ def build_cleaning_plan(
         },
         "notes_applied": list(notes),
         "reasoning": reasoning,
-        "revision_warning": warning_msg,
         "web_research": web_research,
     }
     plan["last_diff"] = _compute_plan_diff(prior, plan)

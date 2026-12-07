@@ -65,12 +65,13 @@ class OrchestratorState(TypedDict, total=False):
     top_k_override: Optional[int]
     selected_models: list[str]
     balance_override: Optional[str]
-    picked_model_name: Optional[str]
-    picked_model_stage: Optional[str]
     picked_entry_id: Optional[str]
     phase2_diff: list[dict[str, Any]]
     cur_balance: str
     cur_trials: int
+    search_mode: str
+    include_extended: bool
+    enable_stacking: bool
     locked_no_smote: bool
 
     benchmark_board: list[dict[str, Any]]
@@ -135,7 +136,7 @@ def _has_no_smote_lock(goal: str, notes: list[str], cleaning_plan: dict[str, Any
     texts = [goal, *notes]
     for txt in reversed(texts):
         t = str(txt or "").lower()
-        if any(p in t for p in ("no smote", "without smote", "skip smote", "disable smote", "remove smote", "no balanc")):
+        if cleaning_agent.is_no_smote(t):
             return True
         if "smote" in t:
             return False
@@ -203,8 +204,6 @@ def cleaning_plan_node(state: OrchestratorState) -> dict[str, Any]:
         typed_overrides=state.get("typed_cleaning_overrides") or None,
     )
     events = _append_event({**state, "events": events}, "cleaning_agent", "Cleaning plan ready (raw data untouched)", status="done")
-    if plan.get("revision_warning"):
-        events = _append_event({**state, "events": events}, "warning", plan["revision_warning"], status="waiting")
     events = _append_event({**state, "events": events}, "checkpoint", "Waiting for human pre-transform approval", status="waiting")
     return {
         "cleaning_plan": plan,
@@ -274,7 +273,8 @@ def preprocessing_and_split_node(state: OrchestratorState) -> dict[str, Any]:
             cleaning_plan=state.get("cleaning_plan", {}),
             canonical_lists=state.get("canonical_lists", {}),
         )
-        validation.validate_after(res["cleaned_df"], state.get("target"))
+        keep_dupes = state.get("cleaning_plan", {}).get("duplicates", {}).get("action") == "skip_duplicates"
+        validation.validate_after(res["cleaned_df"], state.get("target"), allow_duplicates=keep_dupes)
         pv = validation.validate_transformed(res["X_train_ready"], res["X_test_ready"])
 
         artifacts = dict(state.get("artifacts", {}))
@@ -400,6 +400,9 @@ def phase2_plan_node(state: OrchestratorState) -> dict[str, Any]:
         "cur_trials": n_trials,
         "top_k": top_k,
         "cur_balance": bal,
+        "search_mode": "standard",
+        "include_extended": False,
+        "enable_stacking": True,
         "locked_no_smote": locked_no_smote,
         "evaluation_mode": eval_mode,
         "best_round_score": None,
@@ -417,6 +420,7 @@ def benchmark_node(state: OrchestratorState) -> dict[str, Any]:
         balance_strategy=state.get("cur_balance", "none"), seed=seed,
         selected_models=state.get("selected_models") or None,
         cleaning_plan=state.get("cleaning_plan"), cv_seed=42,
+        include_extended=bool(state.get("include_extended", False)),
     )
     return {"benchmark_board": board, "higher_is_better": hib}
 
@@ -426,6 +430,8 @@ def tune_node(state: OrchestratorState) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     X_train, y_train = _split_df_xy(state, "train_raw")
     seed = 42 + int(state.get("retry_count", 0))
+    sel = list(state.get("selected_models") or [])
+    stack_on = bool(state.get("enable_stacking", True)) and (not sel or "StackingEnsemble" in sel)
 
     res = tuning_agent.tune_and_select(
         X_train, y_train, state["problem_type"], state["target_metric"], state["benchmark_board"],
@@ -435,6 +441,8 @@ def tune_node(state: OrchestratorState) -> dict[str, Any]:
         seed=seed,
         cleaning_plan=state.get("cleaning_plan"),
         cv_seed=42,
+        search_mode=state.get("search_mode", "standard"),
+        enable_stacking=stack_on,
     )
     round_model = out_dir / "round_model.joblib"
     round_bundle = out_dir / "round_bundle.joblib"
@@ -524,12 +532,18 @@ def retry_adjust_node(state: OrchestratorState) -> dict[str, Any]:
         int(state.get("cur_trials", 12)),
         locked_no_smote=bool(state.get("locked_no_smote", False)),
     )
-    events = _append_event(state, "retry", f"Validation score below target; starting retry round {r_idx + 1}/3")
+    events = _append_event(
+        state, "retry",
+        f"Validation score below target; adaptive retry {r_idx + 1}/3 (wide search, extended models + OOF stacking)"
+    )
     return {
         "retry_count": r_idx + 1,
         "cur_balance": cfg["balance_strategy"],
         "cur_trials": cfg["n_trials"],
         "top_k": cfg["top_k"],
+        "search_mode": cfg.get("search_mode", "wide"),
+        "include_extended": bool(cfg.get("include_extended", True)),
+        "enable_stacking": bool(cfg.get("enable_stacking", True)),
         "events": events,
     }
 
@@ -608,23 +622,19 @@ def deploy_checkpoint(state: OrchestratorState) -> dict[str, Any]:
             selected_models=state.get("selected_models") or None,
         )
         sub_action = parsed.get("action", "revise")
-        if resume.get("picked_model_name") or resume.get("picked_entry_id"):
+        if resume.get("picked_entry_id"):
             sub_action = "select_model"
-            parsed["picked_model_name"] = resume.get("picked_model_name")
-            parsed["picked_model_stage"] = resume.get("picked_model_stage")
             parsed["picked_entry_id"] = resume.get("picked_entry_id")
 
         note_reason = parsed.get("reasoning") or fb or "updated tuning settings"
         eval_mode = "exploratory" if state.get("holdout_evaluated") else state.get("evaluation_mode", "standard")
-        if sub_action == "select_model" and (parsed.get("picked_model_name") or parsed.get("picked_entry_id")):
-            picked = parsed.get("picked_model_name") or parsed.get("picked_entry_id")
+        if sub_action == "select_model" and parsed.get("picked_entry_id"):
+            picked = parsed["picked_entry_id"]
             events = _append_event(state, "model_select", f"Switched validation candidate to {picked}: {note_reason}")
             return {
                 "deploy_action": "select_model",
                 "revision_notes": notes,
-                "picked_model_name": parsed.get("picked_model_name"),
-                "picked_model_stage": parsed.get("picked_model_stage"),
-                "picked_entry_id": parsed.get("picked_entry_id"),
+                "picked_entry_id": picked,
                 "evaluation_mode": eval_mode,
                 "reasoning": note_reason,
                 "events": events,
@@ -678,26 +688,27 @@ def select_model_node(state: OrchestratorState) -> dict[str, Any]:
     ptype = state.get("problem_type") or "classification"
     board = state.get("leaderboard", [])
     target_id = state.get("picked_entry_id")
-    target_name = state.get("picked_model_name")
-    target_stage = state.get("picked_model_stage")
 
     matches = [r for r in board if target_id and r.get("entry_id") == target_id]
-    if not matches and target_name:
-        matches = [r for r in board if r["model_name"] == target_name and (not target_stage or r.get("stage") == target_stage)]
-    if not matches and target_name:
-        matches = [r for r in board if r["model_name"] == target_name]
     if not matches:
-        raise ValueError(f"Requested model '{target_id or target_name}' was not found on the leaderboard.")
-    tuned_matches = [r for r in matches if r.get("stage") == "optuna_tuned"]
-    entry = (tuned_matches or matches)[0]
+        raise ValueError(f"Requested model '{target_id}' was not found on the leaderboard.")
+    entry = matches[0]
     if entry.get("benchmark_only"):
         raise ValueError(f"Model '{entry['model_name']}' is benchmark-only and cannot be packaged for prediction.")
 
     X_train_raw, y_train_raw = _split_df_xy(state, "train_raw")
     bal = state.get("cur_balance", "none")
     params = dict(entry.get("params") or {})
+    spw = 1.0
+    smote_k = 5
+    if ptype == "classification":
+        y_enc, _ = model_agent.encode_target_if_needed(y_train_raw)
+        spw = model_agent._xgb_scale_pos_weight(y_enc, bal)
+        n_splits_sel = min(5, max(2, int(pd.Series(y_enc).value_counts().min())))
+        smote_k = model_agent.fold_smote_k(y_enc, n_splits_sel)
     pipe = model_agent.build_fold_pipeline(
-        entry["model_name"], ptype, balance_strategy=bal, params=params, seed=42, cleaning_plan=state.get("cleaning_plan")
+        entry["model_name"], ptype, balance_strategy=bal, params=params, seed=42,
+        cleaning_plan=state.get("cleaning_plan"), scale_pos_weight=spw, smote_k=smote_k,
     )
 
     if ptype == "clustering":
@@ -763,12 +774,19 @@ def deploy_package_node(state: OrchestratorState) -> dict[str, Any]:
     X_train_raw, y_train_raw = _split_df_xy(state, "train_raw")
     X_test_raw, y_test_raw = _split_df_xy(state, "test_raw")
 
-    # Fit exact locked pipeline on 100% of training rows only
-    final_pipe = model_agent.build_fold_pipeline(
-        best_name, ptype, balance_strategy=bal, params=best_params, seed=42, cleaning_plan=cleaning_plan
-    )
+    spw = 1.0
+    smote_k = 5
     if ptype == "classification":
         y_arr, le = model_agent.encode_target_if_needed(y_train_raw)
+        spw = model_agent._xgb_scale_pos_weight(y_arr, bal)
+        smote_k = model_agent.fold_smote_k(y_arr, n_splits=1)
+
+    # Fit exact locked pipeline on 100% of training rows only
+    final_pipe = model_agent.build_fold_pipeline(
+        best_name, ptype, balance_strategy=bal, params=best_params, seed=42,
+        cleaning_plan=cleaning_plan, scale_pos_weight=spw, smote_k=smote_k,
+    )
+    if ptype == "classification":
         final_pipe.fit(X_train_raw, y_arr)
     elif ptype == "regression":
         final_pipe.fit(X_train_raw, y_train_raw.to_numpy())
@@ -780,7 +798,11 @@ def deploy_package_node(state: OrchestratorState) -> dict[str, Any]:
         final_pipe, X_test_raw, y_test_raw, ptype, label_encoder=le, threshold=cutoff
     )
 
-    fitted_prep = final_pipe.named_steps["prep"].ct_ if hasattr(final_pipe, "named_steps") and "prep" in final_pipe.named_steps else final_pipe
+    fitted_prep = (
+        final_pipe.named_steps["prep"].ct_
+        if hasattr(final_pipe, "named_steps") and "prep" in final_pipe.named_steps
+        else None
+    )
     fitted_model = tuning_agent._extract_fitted_model(final_pipe)
     raw_features = list(X_train_raw.columns)
     numeric_cols = X_train_raw.select_dtypes("number").columns.tolist()
